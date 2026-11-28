@@ -1550,6 +1550,10 @@ fn a_held_installer_lock_refuses_and_a_leftover_lock_file_does_not() {
         assert!(String::from_utf8_lossy(&result.stderr).contains("install.lock"));
     }
     assert_eq!(fs::read(&site).unwrap(), before);
+    // Closing alone may not release it: a process another test is starting can
+    // briefly hold a copy of this descriptor, and the lock lives until the last
+    // copy closes. Unlocking releases it regardless.
+    held.unlock().unwrap();
     drop(held);
     // Older releases identified the owner by file contents and an empty file wedged them.
     fs::write(f.game.join(".luabuddy/native-install.lock"), "").unwrap();

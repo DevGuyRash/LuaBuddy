@@ -195,12 +195,14 @@ fn resolve(
         infos: BTreeMap::new(),
         failures: BTreeMap::new(),
     };
+    // Scanned once, the first time a profile needs it.
+    let mut roots = None;
     for profile in profiles {
         if !profile.enabled && !native.contains(&profile.id) {
             continue;
         }
         let resolved = if profile.enabled {
-            discover_one(context, profile, register)
+            discover_one(context, profile, register, &mut roots)
         } else {
             native_info(context, &profile.id).and_then(|info| metadata(context, &profile.id, info))
         };
@@ -310,6 +312,7 @@ fn discover_one(
     context: &mut Context<'_, '_>,
     profile: &Profile,
     register: bool,
+    roots: &mut Option<Vec<PathBuf>>,
 ) -> Result<(NativeMetadata, Value)> {
     let mut info = if profile.path.is_some() {
         Value::default()
@@ -359,7 +362,7 @@ fn discover_one(
             )
         } else {
             searched = true;
-            info = search(context, &profile.id, register)?;
+            info = search(context, &profile.id, register, roots)?;
             if info.is_nil() && !steam(context)? {
                 return Err(format!(
                     "Mod not installed: {}. Steam is unavailable, so Workshop items were not searched; install it or set path to its mod directory.",
@@ -427,8 +430,17 @@ fn discover_one(
 
 /// The first folder outside the game's own list whose mod.info the game reads
 /// as this ID. Only folders that declare it are repaired.
-fn search(context: &mut Context<'_, '_>, id: &ModId, register: bool) -> Result<Value> {
-    for root in flat_roots(context)? {
+fn search(
+    context: &mut Context<'_, '_>,
+    id: &ModId,
+    register: bool,
+    roots: &mut Option<Vec<PathBuf>>,
+) -> Result<Value> {
+    let candidates = match roots {
+        Some(roots) => roots.clone(),
+        None => roots.insert(flat_roots(context)?).clone(),
+    };
+    for root in candidates {
         if declared_id(&root).as_deref() != Some(id.as_str()) {
             continue;
         }

@@ -263,6 +263,44 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         !native.is_nil(),
         "the game still reports FlatLocal as missing"
     );
+    // The search follows the game's mod-folder order, as `-modfolders` sets it.
+    write(
+        &fixture.0,
+        "cache/mods/OrderLocal/mod.info",
+        "name=OrderLocal\nid=OrderLocal\nversionMin=42.0\n",
+    )?;
+    let order_local = [Profile::parse(
+        fixture.0.join("config/order.properties"),
+        "id=OrderLocal\n",
+    )?];
+    let set_order = |context: &mut lua::Context<'_, '_>, order: &str| {
+        context.jni(|env| {
+            let filesystem = env
+                .get_static_field(
+                    "zombie/ZomboidFileSystem",
+                    "instance",
+                    "Lzombie/ZomboidFileSystem;",
+                )?
+                .l()?;
+            let order = env.new_string(order)?;
+            env.call_method(
+                filesystem,
+                "setModFoldersOrder",
+                "(Ljava/lang/String;)V",
+                &[JValue::Object(&order)],
+            )?;
+            Ok(())
+        })
+    };
+    set_order(&mut context, "workshop,steam")?;
+    let without = game::discover(&mut context, &order_local, &BTreeSet::new())?;
+    assert!(!without.metadata.contains_key(&ModId::new("OrderLocal")?));
+    set_order(&mut context, "workshop,steam,mods")?;
+    let with = game::discover(&mut context, &order_local, &BTreeSet::new())?;
+    assert_eq!(
+        with.metadata[&ModId::new("OrderLocal")?].roots,
+        vec![fixture.0.join("cache/mods/OrderLocal")]
+    );
     // A Build 41 mod keeps mod.info at its top too, without asking for 42.
     write(
         &fixture.0,
@@ -283,7 +321,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         old.failures
     );
     println!(
-        "PASS: actual native identity, dependency metadata, registered symlink precedence, flat Workshop root, flat folder found by ID after a read-ahead, unavailable versions, no-Steam refusal and cache recovery"
+        "PASS: actual native identity, dependency metadata, registered symlink precedence, flat Workshop root, flat folder found by ID after a read-ahead and in the configured mod-folder order, unavailable versions, no-Steam refusal and cache recovery"
     );
     write(
         &fixture.0,
