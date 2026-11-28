@@ -318,21 +318,12 @@ fn discover_one(
     } else {
         native_info(context, &profile.id)?
     };
-    if info.is_nil() && (profile.path.is_some() || profile.workshop.is_some()) {
+    let mut searched = false;
+    if info.is_nil() {
         let root = if let Some(path) = &profile.path {
-            luabuddy_core::source::absolute_normalized_path(path).map_err(|e| e.to_string())?
-        } else {
-            let workshop_id = profile.workshop.ok_or("Missing Workshop identity")?;
-            let steam = context.jni(|env| {
-                env.call_static_method(
-                    "zombie/core/znet/SteamUtils",
-                    "isSteamModeEnabled",
-                    "()Z",
-                    &[],
-                )?
-                .z()
-            })?;
-            if !steam {
+            Some(luabuddy_core::source::absolute_normalized_path(path).map_err(|e| e.to_string())?)
+        } else if let Some(workshop_id) = profile.workshop {
+            if !steam(context)? {
                 return Err(format!(
                     "Steam is unavailable for Workshop item {workshop_id}; set path to its root directory."
                 ));
@@ -360,16 +351,49 @@ fn discover_one(
                     "Workshop item {workshop_id} is not available; install it through Steam or set path to its root directory."
                 ));
             }
-            luabuddy_core::source::absolute_normalized_path(&PathBuf::from(context.text(&folder)?))
-                .map_err(|e| e.to_string())?
+            Some(
+                luabuddy_core::source::absolute_normalized_path(&PathBuf::from(
+                    context.text(&folder)?,
+                ))
+                .map_err(|e| e.to_string())?,
+            )
+        } else {
+            searched = true;
+            info = search(context, &profile.id, register)?;
+            if info.is_nil() && !steam(context)? {
+                return Err(format!(
+                    "Mod not installed: {}. Steam is unavailable, so Workshop items were not searched; install it or set path to its mod directory.",
+                    profile.id
+                ));
+            }
+            None
         };
-        if register && profile.workshop.is_some() && root.join("mod.info").is_file() {
-            repair_flat_root(context, &root)?;
+        if let Some(root) = root {
+            if register && root.join("mod.info").is_file() {
+                repair_flat_root(context, &root)?;
+            }
+            info = read_mod_info(context, &root)?;
         }
-        info = read_mod_info(context, &root)?;
     }
     let resolved = metadata(context, &profile.id, info)?;
-    if register && profile.workshop.is_some() {
+    // A mod found outside the game's own list, by any of the routes above, is
+    // registered so the game's lookups by ID find it too.
+    let unknown = register && profile.path.is_none() && {
+        let filesystem = instance(context)?;
+        let id = context.string(profile.id.as_str())?;
+        context.jni(|env| {
+            let dir = env
+                .call_method(
+                    filesystem.object(),
+                    "getModDir",
+                    "(Ljava/lang/String;)Ljava/lang/String;",
+                    &[JValue::Object(id.object())],
+                )?
+                .l()?;
+            Ok(dir.is_null())
+        })?
+    };
+    if register && (profile.workshop.is_some() || searched || unknown) {
         let filesystem = instance(context)?;
         let dir = object_method(context, &resolved.1, "getDir", "()Ljava/lang/String;")?;
         context.jni(|env| {
@@ -380,10 +404,240 @@ fn discover_one(
                 "(Ljava/lang/String;Ljava/lang/String;)V",
                 &[JValue::Object(&id), JValue::Object(dir.object())],
             )?;
+            // The game remembers an ID it could not find and answers every
+            // later lookup from that, even after the mod is read.
+            let missing = env
+                .get_static_field(
+                    "zombie/gameStates/ChooseGameInfo",
+                    "MissingMods",
+                    "Ljava/util/HashSet;",
+                )?
+                .l()?;
+            env.call_method(
+                missing,
+                "remove",
+                "(Ljava/lang/Object;)Z",
+                &[JValue::Object(&id)],
+            )?;
             Ok(())
         })?;
     }
     Ok(resolved)
+}
+
+/// The first folder outside the game's own list whose mod.info the game reads
+/// as this ID. Only folders that declare it are repaired.
+fn search(context: &mut Context<'_, '_>, id: &ModId, register: bool) -> Result<Value> {
+    for root in flat_roots(context)? {
+        if declared_id(&root).as_deref() != Some(id.as_str()) {
+            continue;
+        }
+        if register {
+            repair_flat_root(context, &root)?;
+        }
+        let info = read_mod_info(context, &root)?;
+        if !info.is_nil() {
+            let found = object_method(context, &info, "getId", "()Ljava/lang/String;")?;
+            if context.text(&found)? == id.as_str() {
+                return Ok(info);
+            }
+        }
+    }
+    Ok(Value::default())
+}
+
+/// Folders with mod.info at their top level that the game's own list leaves
+/// out, because it looks only in `common/` and version folders: the folders
+/// inside each place the game keeps mods and the Workshop items themselves, in
+/// the game's configured order.
+pub fn flat_roots(context: &mut Context<'_, '_>) -> Result<Vec<PathBuf>> {
+    let filesystem = instance(context)?;
+    let listed = context.jni(|env| {
+        let list = env.new_object("java/util/ArrayList", "()V", &[])?;
+        env.call_method(
+            filesystem.object(),
+            "getAllModFolders",
+            "(Ljava/util/List;)V",
+            &[JValue::Object(&list)],
+        )?;
+        Value::retain(env, list)
+    })?;
+    let mut native = BTreeSet::new();
+    for folder in java_list(context, &listed)? {
+        native.insert(PathBuf::from(context.text(&folder)?));
+    }
+    // Listing them settles the game's order, `-modfolders` or its default.
+    let order = context.jni(|env| {
+        // A private field; without it the game's default order is used.
+        let order = match env.get_field(filesystem.object(), "modFoldersOrder", "Ljava/util/List;")
+        {
+            Ok(order) => order.l()?,
+            Err(_) => {
+                env.exception_clear()?;
+                jni::objects::JObject::null()
+            }
+        };
+        Value::retain(env, order)
+    })?;
+    let mut categories = Vec::new();
+    if order.is_nil() {
+        categories.extend(["workshop", "steam", "mods"].map(String::from));
+    } else {
+        for category in java_list(context, &order)? {
+            categories.push(context.text(&category)?);
+        }
+    }
+    let mut roots = Vec::new();
+    for category in categories {
+        match category.as_str() {
+            "workshop" => {
+                for parent in parents(context, &filesystem, "getStagedItemModsFolders")? {
+                    roots.extend(children(&parent));
+                }
+            }
+            "steam" => {
+                for parent in parents(context, &filesystem, "getInstalledItemModsFolders")? {
+                    roots.extend(children(&parent));
+                }
+                roots.extend(workshop_items(context)?);
+            }
+            "mods" => {
+                let local = context.jni(|env| {
+                    let name = env.new_string("mods")?;
+                    let local = env
+                        .call_method(
+                            filesystem.object(),
+                            "getCacheDirSub",
+                            "(Ljava/lang/String;)Ljava/lang/String;",
+                            &[JValue::Object(&name)],
+                        )?
+                        .l()?;
+                    Value::retain(env, local)
+                })?;
+                if !local.is_nil() {
+                    roots.extend(children(&PathBuf::from(context.text(&local)?)));
+                }
+            }
+            _ => (),
+        }
+    }
+    // A Build 41 mod also keeps mod.info at its top, and its mod.info rarely
+    // names a version, so only one that asks for Build 42 or later counts. The
+    // game also skips its example mod.
+    let mut seen = BTreeSet::new();
+    roots.retain(|root| {
+        let example = root
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("examplemod"));
+        let build42 = declared(root, "versionMin=")
+            .and_then(|version| version.split('.').next()?.parse::<u32>().ok())
+            .is_some_and(|major| major >= 42);
+        !example && build42 && !native.contains(root) && seen.insert(root.clone())
+    });
+    Ok(roots)
+}
+
+fn parents(
+    context: &mut Context<'_, '_>,
+    filesystem: &Value,
+    method: &str,
+) -> Result<Vec<PathBuf>> {
+    let listed = context.jni(|env| {
+        let list = env.new_object("java/util/ArrayList", "()V", &[])?;
+        env.call_method(
+            filesystem.object(),
+            method,
+            "(Ljava/util/List;)V",
+            &[JValue::Object(&list)],
+        )?;
+        Value::retain(env, list)
+    })?;
+    let mut parents = Vec::new();
+    for parent in java_list(context, &listed)? {
+        parents.push(PathBuf::from(context.text(&parent)?));
+    }
+    Ok(parents)
+}
+
+fn children(parent: &std::path::Path) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = std::fs::read_dir(parent)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .collect();
+    found.sort();
+    found
+}
+
+/// The installed Workshop items' own folders; none without Steam.
+fn workshop_items(context: &mut Context<'_, '_>) -> Result<Vec<PathBuf>> {
+    if !steam(context)? {
+        return Ok(Vec::new());
+    }
+    context.jni(|env| {
+        let workshop = env
+            .get_static_field(
+                "zombie/core/znet/SteamWorkshop",
+                "instance",
+                "Lzombie/core/znet/SteamWorkshop;",
+            )?
+            .l()?;
+        let array = env
+            .call_method(
+                workshop,
+                "GetInstalledItemFolders",
+                "()[Ljava/lang/String;",
+                &[],
+            )?
+            .l()?;
+        if array.is_null() {
+            return Ok(Vec::new());
+        }
+        let array = jni::objects::JObjectArray::from(array);
+        let mut folders = Vec::new();
+        for index in 0..env.get_array_length(&array)? {
+            let folder = env.get_object_array_element(&array, index)?;
+            if !folder.is_null() {
+                let folder = env.auto_local(jni::objects::JString::from(folder));
+                folders.push(PathBuf::from(
+                    env.get_string(&folder)?.to_string_lossy().into_owned(),
+                ));
+            }
+        }
+        Ok(folders)
+    })
+}
+
+fn steam(context: &mut Context<'_, '_>) -> Result<bool> {
+    context.jni(|env| {
+        env.call_static_method(
+            "zombie/core/znet/SteamUtils",
+            "isSteamModeEnabled",
+            "()Z",
+            &[],
+        )?
+        .z()
+    })
+}
+
+/// The `id=` a folder's top-level mod.info declares, so a mod can be found
+/// without repairing every folder it might be in. The game's parser still
+/// confirms it.
+pub(crate) fn declared_id(root: &std::path::Path) -> Option<String> {
+    declared(root, "id=")
+}
+
+/// A key in a folder's top-level mod.info, read as the game reads it: a line
+/// that starts with the key, the last such line winning, with undecodable
+/// bytes replaced.
+fn declared(root: &std::path::Path, key: &str) -> Option<String> {
+    let bytes = std::fs::read(root.join("mod.info")).ok()?;
+    String::from_utf8_lossy(&bytes)
+        .lines()
+        .filter(|line| line.starts_with(key))
+        .map(|line| line.replace(key, "").trim().to_owned())
+        .next_back()
 }
 
 pub(crate) fn repair_flat_root(

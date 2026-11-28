@@ -223,8 +223,67 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &BTreeSet::new(),
     )?;
     assert!(after.metadata.contains_key(&ModId::new("Library")?));
+    // A mod with mod.info at the top of its folder, which the game's own list
+    // leaves out, is found from its ID alone, even after the read-ahead has
+    // already looked at it.
+    write(
+        &fixture.0,
+        "cache/mods/OtherFlat/mod.info",
+        "name=OtherFlat\nid=OtherFlat\nversionMin=42.0\n",
+    )?;
+    write(
+        &fixture.0,
+        "cache/mods/FlatLocal/mod.info",
+        "\u{feff}name=FlatLocal\nid=Draft\nid=FlatLocal\nversionMin=42.0\n",
+    )?;
+    write(
+        &fixture.0,
+        "cache/mods/AAOld/mod.info",
+        "name=AAOld\nid=FlatLocal\nversionMin=42.0\n",
+    )?;
+    write(
+        &fixture.0,
+        "cache/mods/AAOld/42/mod.info",
+        "name=AANew\nid=AANew\nversionMin=42.0\n",
+    )?;
+    let flat_local = [Profile::parse(
+        fixture.0.join("config/flat-local.properties"),
+        "id=FlatLocal\n",
+    )?];
+    let ahead = game::locate(&mut context, &flat_local, &BTreeSet::new())?;
+    assert!(!ahead.metadata.contains_key(&ModId::new("FlatLocal")?));
+    let found = game::discover(&mut context, &flat_local, &BTreeSet::new())?;
+    assert_eq!(
+        found.metadata[&ModId::new("FlatLocal")?].roots,
+        vec![fixture.0.join("cache/mods/FlatLocal")]
+    );
+    let id = context.string("FlatLocal")?;
+    let native = lua::first(context.call_global("getModInfoByID", &[id])?);
+    assert!(
+        !native.is_nil(),
+        "the game still reports FlatLocal as missing"
+    );
+    // A Build 41 mod keeps mod.info at its top too, without asking for 42.
+    write(
+        &fixture.0,
+        "cache/mods/OldB41/mod.info",
+        "name=OldB41\nid=OldB41\n",
+    )?;
+    let old = game::discover(
+        &mut context,
+        &[Profile::parse(
+            fixture.0.join("config/old.properties"),
+            "id=OldB41\n",
+        )?],
+        &BTreeSet::new(),
+    )?;
+    assert!(
+        old.failures[&ModId::new("OldB41")?].contains("Workshop items were not searched"),
+        "{:?}",
+        old.failures
+    );
     println!(
-        "PASS: actual native identity, dependency metadata, registered symlink precedence, flat Workshop root, unavailable versions, no-Steam refusal and cache recovery"
+        "PASS: actual native identity, dependency metadata, registered symlink precedence, flat Workshop root, flat folder found by ID after a read-ahead, unavailable versions, no-Steam refusal and cache recovery"
     );
     write(
         &fixture.0,
@@ -409,7 +468,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ModId::new("Consumer")?,
         ModDiagnostic {
             status: ModStatus::Loaded,
-                        stage: "complete".into(),
+            stage: "complete".into(),
             timings_ms: BTreeMap::new(),
             profile: profiles[0].file.clone(),
             source: None,

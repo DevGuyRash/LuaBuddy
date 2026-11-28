@@ -8,7 +8,7 @@ use crate::{
     profile_store,
     steam::ItemId,
 };
-use jni::objects::{JObjectArray, JValue};
+use jni::objects::JValue;
 use luabuddy_core::{ModId, Profile};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -75,9 +75,9 @@ impl Catalog {
                 queue.push_back((folder, true));
             }
         }
-        for folder in workshop_folders(context)? {
-            let flat = PathBuf::from(&folder).join("mod.info").is_file();
-            if flat && seen.insert(folder.clone()) {
+        for folder in game::flat_roots(context)? {
+            let folder = folder.to_string_lossy().into_owned();
+            if seen.insert(folder.clone()) {
                 queue.push_back((folder, false));
             }
         }
@@ -98,6 +98,15 @@ impl Catalog {
         let mut changed = false;
         while let Some((directory, native)) = self.queue.pop_front() {
             changed = true;
+            // Reading a copy outside the game's list would make the game prefer
+            // it over the installed mod with the same ID, which is read first.
+            let shadowed = !native
+                && game::declared_id(std::path::Path::new(&directory))
+                    .and_then(|id| ModId::new(id).ok())
+                    .is_some_and(|id| self.mods.contains_key(&id));
+            if shadowed {
+                continue;
+            }
             match read(context, &directory, native) {
                 Ok(Some(found)) => {
                     self.mods
@@ -253,51 +262,6 @@ impl Catalog {
         result.sort();
         result
     }
-}
-
-fn workshop_folders(context: &mut Context<'_, '_>) -> Result<Vec<String>> {
-    let steam = context.jni(|env| {
-        env.call_static_method(
-            "zombie/core/znet/SteamUtils",
-            "isSteamModeEnabled",
-            "()Z",
-            &[],
-        )?
-        .z()
-    })?;
-    if !steam {
-        return Ok(Vec::new());
-    }
-    context.jni(|env| {
-        let workshop = env
-            .get_static_field(
-                "zombie/core/znet/SteamWorkshop",
-                "instance",
-                "Lzombie/core/znet/SteamWorkshop;",
-            )?
-            .l()?;
-        let array = env
-            .call_method(
-                workshop,
-                "GetInstalledItemFolders",
-                "()[Ljava/lang/String;",
-                &[],
-            )?
-            .l()?;
-        if array.is_null() {
-            return Ok(Vec::new());
-        }
-        let array = JObjectArray::from(array);
-        let mut folders = Vec::new();
-        for index in 0..env.get_array_length(&array)? {
-            let folder = env.get_object_array_element(&array, index)?;
-            if !folder.is_null() {
-                let folder = env.auto_local(jni::objects::JString::from(folder));
-                folders.push(env.get_string(&folder)?.to_string_lossy().into_owned());
-            }
-        }
-        Ok(folders)
-    })
 }
 
 fn read(context: &mut Context<'_, '_>, directory: &str, native: bool) -> Result<Option<Mod>> {

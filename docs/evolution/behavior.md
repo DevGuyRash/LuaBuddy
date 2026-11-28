@@ -8,7 +8,7 @@ The acceptance source is [the original request](request.md). The migration basel
 | --- | --- | --- |
 | Fresh selection is empty; arbitrary IDs preserve Unicode and portable filenames. | `luabuddy-core::profile`, Rust installer, UI persistence. | Real catalog consumer, installer CLI journeys, native profile parsing, graphical persisted selection. |
 | Java properties escaping, continuations, booleans, duplicate IDs, and precise legacy-hook refusal. | Core profile parser and integrity-checked migration catalog. | Core contracts, archived original-hook migration, invalid custom hook native consumer, graphical continued-property preservation. |
-| Native discovery/version/dependency metadata, registered aliases, flat Workshop fallback and cache recovery. | Native game adapter. | Actual game/JVM metadata consumer. |
+| Native discovery/version/dependency metadata, registered aliases, top-level mod.info discovery and cache recovery. | Native game adapter. | Actual game/JVM metadata consumer. |
 | Common/version precedence, shared/client separation, normalized aliases, server/translation source exclusion and deterministic glob filtering. | Core source scanner and module registry. | Actual production runtime fixtures and source-policy contracts. |
 | Native requirements plus optional before/after/preloads; missing requirements/cycles; native-active reciprocal order. | Core resolver and session preflight. | Actual native runtime ordering and failure-isolation cases. |
 | All shared phases precede clients; hooks and scoped boot replay finish before dependent clients. | Rust runtime pipeline. | Actual production phase/replay consumer. |
@@ -56,7 +56,7 @@ These identifiers come from the actual `profiles/*.properties` catalog. Only exp
 | `SuperOl3gContextMenuIcons` | None. | Optional companion order, mounting and startup replay. |
 | `TrueLineOfSight` | `TrueLineOfSight` | Mounting and upstream preferences. |
 | `vac_mod_b42_10` | None. | Native ID-only initialization. |
-| `WalkLootForage` | `WalkLootForage` | Flat Workshop fallback, startup replay and preferences. |
+| `WalkLootForage` | `WalkLootForage` | Found from its top-level mod.info by ID, startup replay and preferences. |
 | `WhatItDoes` | None. | Scoped startup initialization. |
 
 Recount the current catalog through `luabuddy profiles --profiles-dir profiles`. The package's migration catalog records the exact original hook digests without retaining executable compatibility payloads in the release package. Custom or modified hooks are preserved and refused precisely until their behavior has a supported Rust or bounded declarative replacement.
