@@ -8,8 +8,8 @@ A fresh install enables **no mods**. Install the upstream mods you want separate
 
 | Platform | Where to get it | What has been verified |
 | --- | --- | --- |
-| Native Linux x86_64 (glibc 2.34+) | [Steam Workshop](https://steamcommunity.com/sharedfiles/filedetails/?id=3838682402) or the [v0.1.0-rc.4 GitHub prerelease](https://github.com/DevGuyRash/LuaBuddy/releases/tag/v0.1.0-rc.4) | Native game launch and in-game flows on Build 42.22.2 with earlier packages; rc.4 passed the native game/JVM proofs. [Compatibility and test scope](docs/compatibility.md). |
-| Native Windows x64 | [Experimental command-line package from GitHub Actions](docs/windows-cli.md), not the Workshop archive or rc.4 release | Installation, rollback, and DLL startup in a test directory with a stock JDK, **not** a licensed game launch. Use Steam itself for Workshop delivery. |
+| Native Linux x86_64 (glibc 2.34+) | [Steam Workshop](https://steamcommunity.com/sharedfiles/filedetails/?id=3838682402) or the [v0.1.0-rc.5 GitHub prerelease](https://github.com/DevGuyRash/LuaBuddy/releases/tag/v0.1.0-rc.5) | Native game launch and in-game flows on Build 42.22.2 with earlier packages; rc.5 passed the native game/JVM proofs. [Compatibility and test scope](docs/compatibility.md). |
+| Native Windows x64 | [Experimental command-line package from GitHub Actions](docs/windows-cli.md), not the Workshop archive or rc.5 release | Installation, rollback, and DLL startup in a test directory with a stock JDK, **not** a licensed game launch. Use Steam itself for Workshop delivery. |
 | macOS or Proton | No supported game package | No verified game execution. |
 
 On Linux, close the game, extract the whole archive and double-click `luabuddy` in the extracted folder. Choose **Install / update**, then start the game normally through Steam. [Graphical setup and removal](workshop/Contents/mods/LuaBuddy_SetupGuide/SETUP.md) use an existing Zenity or KDialog utility; without one, use the command line below. To apply a native update, repeat setup from the new archive. Unsubscribing alone does not uninstall the runtime.
@@ -53,7 +53,7 @@ Local mods use the game's native discovery or an explicit `path=` root. A Build 
 
 ## Select optional integrations
 
-The table lists the templates in this source checkout. The published **v0.1.0-rc.4 Linux archive** and the current Workshop package contain all 27 templates listed here; the earlier rc.3 archive lacked **Auto Share Map Markers**, **PourIntoContainer**, and **Shelf Aware!**. Check an extracted package's `profiles/` directory to see what it includes. Unlisted mods can still be selected by native ID, but a profile without a template has no exclusions or other compatibility settings.
+The table lists the templates in this source checkout. The published **v0.1.0-rc.5 Linux archive** and the current Workshop package contain all 27 templates listed here; the rc.3 archive lacked **Auto Share Map Markers**, **PourIntoContainer**, and **Shelf Aware!**. Check an extracted package's `profiles/` directory to see what it includes. Unlisted mods can still be selected by native ID, but a profile without a template has no exclusions or other compatibility settings.
 
 Install the upstream content and choose only the integrations you want. Native dependency metadata remains authoritative. Select additional dependency profiles only when the server or native loader does not already supply them.
 
