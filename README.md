@@ -8,8 +8,8 @@ A fresh install enables **no mods**. Install the upstream mods you want separate
 
 | Platform | Where to get it | What has been verified |
 | --- | --- | --- |
-| Native Linux x86_64 (glibc 2.34+) | [Steam Workshop](https://steamcommunity.com/sharedfiles/filedetails/?id=3838682402) or the [v0.1.0-rc.3 GitHub prerelease](https://github.com/DevGuyRash/LuaBuddy/releases/tag/v0.1.0-rc.3) | Native game launch and in-game flows on Build 42.22.2. [Compatibility and test scope](docs/compatibility.md). |
-| Native Windows x64 | [Experimental command-line package from GitHub Actions](docs/windows-cli.md), not the Workshop archive or rc.3 release | Installation, rollback, and DLL startup in a test directory with a stock JDK, **not** a licensed game launch. Use Steam itself for Workshop delivery. |
+| Native Linux x86_64 (glibc 2.34+) | [Steam Workshop](https://steamcommunity.com/sharedfiles/filedetails/?id=3838682402) or the [v0.1.0-rc.4 GitHub prerelease](https://github.com/DevGuyRash/LuaBuddy/releases/tag/v0.1.0-rc.4) | Native game launch and in-game flows on Build 42.22.2 with earlier packages; rc.4 passed the native game/JVM proofs. [Compatibility and test scope](docs/compatibility.md). |
+| Native Windows x64 | [Experimental command-line package from GitHub Actions](docs/windows-cli.md), not the Workshop archive or rc.4 release | Installation, rollback, and DLL startup in a test directory with a stock JDK, **not** a licensed game launch. Use Steam itself for Workshop delivery. |
 | macOS or Proton | No supported game package | No verified game execution. |
 
 On Linux, close the game, extract the whole archive and double-click `luabuddy` in the extracted folder. Choose **Install / update**, then start the game normally through Steam. [Graphical setup and removal](workshop/Contents/mods/LuaBuddy_SetupGuide/SETUP.md) use an existing Zenity or KDialog utility; without one, use the command line below. To apply a native update, repeat setup from the new archive. Unsubscribing alone does not uninstall the runtime.
@@ -49,11 +49,11 @@ LuaBuddy records each action as an intent, its steps and its outcome in `LuaBudd
 
 Turning a mod off does not unload code that is already running; that ends when you reconnect. [Runtime behavior](docs/runtime.md) defines native-startup, missing-server-code, ordering, reload, and lifecycle limits.
 
-Local mods use the game's native discovery or an explicit `path=` root. The CLI can save a generic local selection with `select --mod ID --path ROOT`. Add `--once` to queue it for one game process, including reconnects. LuaBuddy consumes only its temporary registration and leaves source directories and normal profiles intact. `deselect` disables a future selection, while `deselect --once` cancels an unclaimed registration. See [the full testing workflow](docs/workflows.md#test-a-mod-for-one-game-launch).
+Local mods use the game's native discovery or an explicit `path=` root. A Build 42 mod whose `mod.info` sits at the top of its folder, which the game itself skips, is found from its ID alone. The CLI can save a generic local selection with `select --mod ID --path ROOT`. Add `--once` to queue it for one game process, including reconnects. LuaBuddy consumes only its temporary registration and leaves source directories and normal profiles intact. `deselect` disables a future selection, while `deselect --once` cancels an unclaimed registration. See [the full testing workflow](docs/workflows.md#test-a-mod-for-one-game-launch).
 
 ## Select optional integrations
 
-The table lists the templates in this source checkout. The published **v0.1.0-rc.3 Linux archive** contains 24 templates; **Auto Share Map Markers**, **PourIntoContainer**, and **Shelf Aware!** were added on `main` after that release. Install from a source build containing those templates to use their bundled integrations. Check an extracted package's `profiles/` directory to see what it includes. Unlisted mods can still be selected by native ID, but a profile without a template has no exclusions or other compatibility settings.
+The table lists the templates in this source checkout. The published **v0.1.0-rc.4 Linux archive** and the current Workshop package contain all 27 templates listed here; the earlier rc.3 archive lacked **Auto Share Map Markers**, **PourIntoContainer**, and **Shelf Aware!**. Check an extracted package's `profiles/` directory to see what it includes. Unlisted mods can still be selected by native ID, but a profile without a template has no exclusions or other compatibility settings.
 
 Install the upstream content and choose only the integrations you want. Native dependency metadata remains authoritative. Select additional dependency profiles only when the server or native loader does not already supply them.
 
