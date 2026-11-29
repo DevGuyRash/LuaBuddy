@@ -53,7 +53,7 @@ Local mods use the game's native discovery or an explicit `path=` root. A Build 
 
 ## Select optional integrations
 
-The table lists the templates in this source checkout. The published **v0.1.0-rc.6 Linux archive** and the current Workshop package contain all 27 templates listed here; the rc.3 archive lacked **Auto Share Map Markers**, **PourIntoContainer**, and **Shelf Aware!**. Check an extracted package's `profiles/` directory to see what it includes. Unlisted mods can still be selected by native ID, but a profile without a template has no exclusions or other compatibility settings.
+The table lists the templates in this source checkout. The published **v0.1.0-rc.6 Linux archive** and the current Workshop package contain every template listed here except **Second Nature**, which is new in this checkout; the rc.3 archive lacked **Auto Share Map Markers**, **PourIntoContainer**, and **Shelf Aware!**. Check an extracted package's `profiles/` directory to see what it includes. Unlisted mods can still be selected by native ID, but a profile without a template has no exclusions or other compatibility settings.
 
 Install the upstream content and choose only the integrations you want. Native dependency metadata remains authoritative. Select additional dependency profiles only when the server or native loader does not already supply them.
 
@@ -85,6 +85,7 @@ Install the upstream content and choose only the integrations you want. Native d
 | [Better Crafting](https://steamcommunity.com/sharedfiles/filedetails/?id=3618123324) | `EURY_CRAFTING` | Restore and apply saved preferences; use upstream recipe browsing, XP tooltips, sorting, ingredient memory, and favorites. |
 | [Banger's Retro Car Dashboard](https://steamcommunity.com/sharedfiles/filedetails/?id=3739256322) | `RetroDashboard` | Mount its images and use the upstream dashboard factory for existing player UI when loading during play. |
 | [Mod Manager Reforged (Client)](https://steamcommunity.com/sharedfiles/filedetails/?id=3737874810) | `MMReforgedC` | Mount images and run its missed boot patch registration. Enable it normally in the game's Mods menu for the main-menu manager. |
+| [Second Nature](https://steamcommunity.com/sharedfiles/filedetails/?id=3847462147) | `SecondNature` | Mount its menu icons and use upstream client Lua without a custom hook. A runtime addition replays its startup, which installs the right-click entry, the moodle and food-tooltip hooks and resumes a remembered Autopilot. Yoga and Meditation need Lifestyle: Hobbies from the server or native loading. |
 | [NeatUI Framework](https://steamcommunity.com/sharedfiles/filedetails/?id=3508537032) | `NeatUI_Framework` | Optional dependency profile for NeatUI Inventory and Mechanics; mount the framework's UI images. |
 
 For PourIntoContainer and Shelf Aware!, [select the complete templates](docs/workflows.md#pour-and-shelf-aware-on-a-multiplayer-client), not an ID-only profile.
