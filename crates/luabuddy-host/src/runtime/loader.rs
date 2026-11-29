@@ -22,7 +22,7 @@ use luabuddy_core::{
         OperationToken, PreparedGeneration, RequestContext,
     },
     resolve,
-    source::{ModuleKey, Owner, Source, scan_sources},
+    source::{Glob, ModuleKey, Owner, Source, scan_sources},
 };
 use serde_json::json;
 use std::{
@@ -474,6 +474,7 @@ impl Run<'_> {
         }
         stage(self.session_id, id, "scan", None)?;
         let mut sources = files.sources?;
+        let patched = patch(&profile.profile, &mut sources, &inputs.active)?;
         let bytes: usize = sources.iter().map(|source| source.text.len()).sum();
         let compiling = Instant::now();
         let mut compiled = Vec::new();
@@ -521,6 +522,7 @@ impl Run<'_> {
             "before": profile.before,
             "after": profile.after,
             "excluded": profile.profile.exclusions(&inputs.active),
+            "patched": patched,
             "profile": profile.profile.file,
         }))
         .write();
@@ -1248,6 +1250,58 @@ impl Steps {
     fn note(&mut self, name: &str, value: serde_json::Value) {
         self.notes.insert(name.to_owned(), value);
     }
+}
+
+/// Makes the profile hook's source edits. A patch that no longer applies leaves
+/// its file as published and says so; the mod still loads. Returns the files changed.
+fn patch(
+    profile: &Profile,
+    sources: &mut [Source],
+    active: &BTreeSet<ModId>,
+) -> Result<Vec<String>> {
+    let Some(hook) = &profile.hook else {
+        return Ok(Vec::new());
+    };
+    let mut patched = Vec::new();
+    for patch in hooks::patches(hook) {
+        let outcome = match sources.iter_mut().find(|source| patch.targets(source)) {
+            Some(source) => patch.apply(&source.text).map(|text| source.text = text),
+            None => {
+                let excluded = profile
+                    .exclusions(active)
+                    .iter()
+                    .map(|glob| Glob::parse(&glob.to_lowercase()).map_err(|e| e.to_string()))
+                    .collect::<Result<Vec<_>>>()?
+                    .iter()
+                    .any(|glob| glob.matches(&patch.file.to_lowercase()));
+                if excluded {
+                    continue;
+                }
+                Err("the mod no longer has that file".to_owned())
+            }
+        };
+        match outcome {
+            Ok(()) => {
+                log::debug(
+                    "mod.patched",
+                    format!("Patched {} so {}", patch.file, patch.reason),
+                )
+                .about(&profile.id)
+                .write();
+                patched.push(patch.file.to_owned());
+            }
+            Err(why) => log::warn(
+                "mod.unpatched",
+                format!(
+                    "Left {} as published because {why}, so this fix is missing: {}. The mod still loads",
+                    patch.file, patch.reason
+                ),
+            )
+            .about(&profile.id)
+            .write(),
+        }
+    }
+    Ok(patched)
 }
 
 /// Why a mod can't run when something it requires didn't load.

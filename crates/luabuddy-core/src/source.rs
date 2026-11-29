@@ -54,6 +54,67 @@ pub struct Source {
     pub text: String,
 }
 
+/// Exact edits to one upstream source file, made in memory before it compiles.
+/// The file on disk is never changed. Each `(find, replace)` edit must occur
+/// exactly once, counting overlapping occurrences; if any edit does not, none
+/// are made and the file runs as published. A matching anchor says nothing about
+/// the code around it, so keep anchors specific.
+#[derive(Debug, Clone, Copy)]
+pub struct Patch {
+    /// Path below `media/lua`, as `exclude` names it, such as `client/Example/Tip.lua`.
+    pub file: &'static str,
+    /// What the edits fix, for the journal.
+    pub reason: &'static str,
+    pub edits: &'static [(&'static str, &'static str)],
+}
+
+impl Patch {
+    pub fn targets(&self, source: &Source) -> bool {
+        source.name.eq_ignore_ascii_case(self.file)
+    }
+
+    pub fn apply(&self, text: &str) -> Result<String, String> {
+        let mut found = Vec::with_capacity(self.edits.len());
+        for (index, (find, replace)) in self.edits.iter().enumerate() {
+            // Every start, overlapping ones included: "aba" occurs twice in "ababa".
+            let at: Vec<usize> = if find.is_empty() {
+                Vec::new()
+            } else {
+                text.char_indices()
+                    .map(|(at, _)| at)
+                    .filter(|&at| text[at..].starts_with(find))
+                    .take(2)
+                    .collect()
+            };
+            if at.len() != 1 {
+                return Err(format!(
+                    "edit {} {} instead of once",
+                    index + 1,
+                    if at.is_empty() {
+                        "matched nothing"
+                    } else {
+                        "matched more than once"
+                    }
+                ));
+            }
+            found.push((at[0], at[0] + find.len(), *replace, index));
+        }
+        found.sort_unstable();
+        let mut result = String::with_capacity(text.len());
+        let mut end = 0;
+        for (start, stop, replace, index) in found {
+            if start < end {
+                return Err(format!("edit {} overlaps another edit", index + 1));
+            }
+            result.push_str(&text[end..start]);
+            result.push_str(replace);
+            end = stop;
+        }
+        result.push_str(&text[end..]);
+        Ok(result)
+    }
+}
+
 pub fn scan_sources(
     profile: &Profile,
     roots: &[PathBuf],

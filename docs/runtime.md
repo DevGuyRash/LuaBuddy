@@ -33,7 +33,7 @@ A profile is a UTF-8 Java-properties file with one native mod ID. Empty installa
 | `preload` | Native or registered modules required before this profile's sources execute. |
 | `mount` | `false` by default. Opts into publishing common/version file paths through the native virtual filesystem. |
 | `replay` | Opt-in `OnGameBoot`, `OnGameStart`, or `OnLoad` callbacks from this profile's restored source files. |
-| `hook` | A supported compiled Rust integration identifier. Unknown identifiers are refused. |
+| `hook` | A supported compiled Rust integration identifier. Unknown identifiers are refused. A hook can also carry [source patches](#source-patches). |
 | `cleanup` | Bounded dotted path to an existing upstream callable, such as `Example.cleanup`. It is metadata, not evaluated source. |
 | `live` | `auto`, `client-shared`, or `startup`. Controls whether source restoration is eligible or native startup is required. |
 
@@ -64,6 +64,14 @@ Dependencies and order are resolved before activation. All selected shared phase
 Paths normalize slash, case, and the optional Lua extension. Shared and client scripts with the same module name remain distinct execution entries. Later ordered providers win logical-path collisions, while each owned source executes at most once in its generation. Shared aliases take precedence over client aliases. Unknown imports delegate to the game's captured original require function.
 
 The first returned value is cached, including nil and false. Tables and closures keep object identity. Circular imports and failed modules do not retry in the same environment. Unrelated healthy profiles can continue, while a required profile's failure propagates to its dependents.
+
+## Source patches
+
+A compiled hook can declare source patches: exact text edits to named upstream files, made in memory after LuaBuddy reads a file and before the game's compiler sees it. Files on disk stay as published. Patches live with the hook in `profiles/hooks.rs`, so a profile that names the hook gets them with no other setting.
+
+A patch names a file by its path below `media/lua`, as `exclude` does, and lists edits that each replace one exact piece of text. Every edit must occur exactly once, counting overlapping occurrences. If any edit matches nothing or more than once, or two edits overlap, none of that file's edits are made: the file runs as published, the mod still loads, and the journal records a `mod.unpatched` warning naming the file and the fix that is missing. An applied patch records `mod.patched`, and the mod's `mod.prepared` entry lists the patched files. A patch whose file the profile excludes is skipped silently; exclusions match patch paths ignoring case.
+
+Patches apply only to sources LuaBuddy loads, the same scope as every other profile field. A mod the game loads natively, in single player or from a server's mod list, runs unpatched. Keep edits as small as the fix allows, anchored on lines specific enough to identify the code they change, and keep each file's line count so upstream error line numbers stay accurate. A missing or repeated anchor stops the patch; an anchor that still matches once after upstream changed the code around it still applies, so a patch is reviewed again when its mod updates.
 
 ## Refresh and reload
 
