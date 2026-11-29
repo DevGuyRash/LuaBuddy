@@ -3,7 +3,7 @@ use luabuddy_core::lifecycle::{
 };
 use luabuddy_core::profile::parse_properties;
 use luabuddy_core::source::{
-    Generation, Glob, ModuleKey, ModuleRegistry, Owner, Require, Source, scan_sources,
+    Generation, Glob, ModuleKey, ModuleRegistry, Owner, Patch, Require, Source, scan_sources,
 };
 use luabuddy_core::{
     ModId, NativeMetadata, Profile, ReplayEvent, ResolvedProfile, SkipReason, read_profiles,
@@ -974,4 +974,58 @@ fn mod_ids_reject_control_characters_and_profiles_have_one_size_limit() {
     assert!(read_profiles(&root.0).is_err());
     fs::write(&big, format!("id=Big\n#{}\n", "x".repeat(1000))).unwrap();
     assert_eq!(read_profiles(&root.0).unwrap().len(), 1);
+}
+
+#[test]
+fn source_patches_make_every_edit_or_none() {
+    const PATCH: Patch = Patch {
+        file: "client/Example/Tip.lua",
+        reason: "test",
+        edits: &[("local a = 1", "local a = 2"), ("draw(a)", "draw(a, b)")],
+    };
+    assert!(PATCH.targets(&source("CLIENT/example/tip.lua")));
+    assert!(!PATCH.targets(&source("client/Example/Other.lua")));
+    // Edits apply wherever they sit, in any order, leaving the rest byte for byte.
+    assert_eq!(
+        PATCH.apply("draw(a)\r\nlocal a = 1\r\n").unwrap(),
+        "draw(a, b)\r\nlocal a = 2\r\n"
+    );
+    // An edit that is missing or ambiguous leaves the file as published.
+    assert_eq!(
+        PATCH.apply("local a = 1\n").unwrap_err(),
+        "edit 2 matched nothing instead of once"
+    );
+    assert_eq!(
+        PATCH.apply("local a = 1\ndraw(a)\ndraw(a)\n").unwrap_err(),
+        "edit 2 matched more than once instead of once"
+    );
+    const OVERLAP: Patch = Patch {
+        file: "client/Example/Tip.lua",
+        reason: "test",
+        edits: &[("a = 1", "a = 3"), ("local a", "local b")],
+    };
+    assert_eq!(
+        OVERLAP.apply("local a = 1").unwrap_err(),
+        "edit 1 overlaps another edit"
+    );
+    const EMPTY: Patch = Patch {
+        file: "client/Example/Tip.lua",
+        reason: "test",
+        edits: &[("", "x")],
+    };
+    assert_eq!(
+        EMPTY.apply("anything").unwrap_err(),
+        "edit 1 matched nothing instead of once"
+    );
+    // Overlapping occurrences are still two places the edit could go.
+    const SELF_OVERLAP: Patch = Patch {
+        file: "client/Example/Tip.lua",
+        reason: "test",
+        edits: &[("aba", "x")],
+    };
+    assert_eq!(
+        SELF_OVERLAP.apply("ababa").unwrap_err(),
+        "edit 1 matched more than once instead of once"
+    );
+    assert_eq!(SELF_OVERLAP.apply("éaba").unwrap(), "éx");
 }
