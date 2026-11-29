@@ -1,0 +1,16 @@
+# Shelf Aware!'s loot tooltip line reserves room by growing the height the
+# tooltip sets, then draws at the final height less that room. A wrapper outside
+# it, such as AllTheInfo's, grows the panel too, so the line landed on that
+# wrapper's rows. These edits draw it where its own room starts.
+file: client/ShelfAware/SA_Loot.lua
+reason: its loot tooltip line sits in the room it reserved, not over another mod's rows
+<<<<<<< find
+    self.setHeight = function(s, h) return realSetHeight(s, h + extraH) end
+=======
+    local lineY; self.setHeight = function(s, h) lineY = h + 3; return realSetHeight(s, h + extraH) end
+>>>>>>> replace
+<<<<<<< find
+    self:drawText(line, 6, self.height - extraH + 3,
+=======
+    self:drawText(line, 6, lineY or (self.height - extraH + 3),
+>>>>>>> replace

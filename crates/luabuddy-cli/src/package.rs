@@ -110,10 +110,10 @@ pub fn verify_package(directory: &Path) -> Result<Package> {
             && (relative.components().count() != 2
                 || !relative
                     .extension()
-                    .is_some_and(|extension| extension == "properties"))
+                    .is_some_and(|extension| extension == "properties" || extension == "patch"))
         {
             return Err(invalid(format!(
-                "Unsupported profile template entry {name:?}; expected a direct .properties file",
+                "Unsupported profile template entry {name:?}; expected a direct .properties or .patch file",
             )));
         }
         let file = bytes(&directory.join(relative), RUNTIME_LIMIT)?;
@@ -159,7 +159,12 @@ pub fn verify_package(directory: &Path) -> Result<Package> {
         verify_pe_role(&cli, false)?;
         verify_pe_role(&runtime_bytes, true)?;
     }
-    read_profiles_if_exists(&directory.join("profiles"))?;
+    let templates = directory.join("profiles");
+    let profiles = read_profiles_if_exists(&templates)?;
+    // Patch files are held to the same rules a package was made with.
+    if templates.is_dir() {
+        template_patches(&templates, &profiles)?;
+    }
     Ok(Package {
         directory,
         manifest,
@@ -259,6 +264,54 @@ pub(crate) fn add_package_file(
     Ok(())
 }
 
+/// The `<hook>.patch` files beside the templates. Each must parse and belong to
+/// a hook some template names.
+fn template_patches(templates: &Path, profiles: &[luabuddy_core::Profile]) -> Result<Vec<PathBuf>> {
+    // A template's own patch= path would point into the user's profile
+    // directory once copied there, so a bundled patch goes through its hook.
+    if let Some(profile) = profiles.iter().find(|profile| !profile.patch.is_empty()) {
+        return Err(invalid(format!(
+            "Template {} names patch=; ship {}.patch beside it and name it with hook= instead",
+            profile.file.display(),
+            profile.hook.as_deref().unwrap_or("<hook>")
+        )));
+    }
+    let mut found = Vec::new();
+    for entry in
+        fs::read_dir(templates).map_err(|e| io_error("Read profile templates", templates, e))?
+    {
+        let path = entry
+            .map_err(|e| io_error("Read profile templates", templates, e))?
+            .path();
+        if path
+            .extension()
+            .is_none_or(|extension| extension != "patch")
+        {
+            continue;
+        }
+        let hook = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or_default();
+        if !profiles
+            .iter()
+            .any(|profile| profile.hook.as_deref() == Some(hook))
+        {
+            return Err(invalid(format!(
+                "Patch file {} has no template with hook={hook}",
+                path.display()
+            )));
+        }
+        let (_, errors) = luabuddy_core::source::read_patches(std::slice::from_ref(&path));
+        if let Some(error) = errors.into_iter().next() {
+            return Err(invalid(error.to_string()));
+        }
+        found.push(path);
+    }
+    found.sort();
+    Ok(found)
+}
+
 pub fn make_package(runtime: &Path, templates: &Path, output: &Path) -> Result<Package> {
     if output.exists() {
         return Err(invalid(format!(
@@ -333,7 +386,7 @@ pub fn make_package(runtime: &Path, templates: &Path, output: &Path) -> Result<P
             include_bytes!("../../../licenses/Rust-standard-library.txt"),
             false,
         )?;
-        for profile in profiles {
+        for profile in &profiles {
             let name = profile
                 .file
                 .file_name()
@@ -344,6 +397,20 @@ pub fn make_package(runtime: &Path, templates: &Path, output: &Path) -> Result<P
                 &mut files,
                 &format!("profiles/{name}"),
                 &bytes(&profile.file, METADATA_LIMIT)?,
+                false,
+            )?;
+        }
+        // A mod's patch file goes with its hook's template, never on its own.
+        for patch in template_patches(templates, &profiles)? {
+            let name = patch
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| invalid("Patch filename must be UTF-8"))?;
+            add_package_file(
+                &stage,
+                &mut files,
+                &format!("profiles/{name}"),
+                &bytes(&patch, luabuddy_core::source::PATCH_LIMIT)?,
                 false,
             )?;
         }

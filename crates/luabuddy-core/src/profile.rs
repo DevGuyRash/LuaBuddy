@@ -139,6 +139,9 @@ pub struct Profile {
     pub cleanup: Option<String>,
     #[serde(default)]
     pub live: Option<LivePolicy>,
+    /// Patch files, relative to this profile's directory unless absolute.
+    #[serde(default)]
+    pub patch: Vec<PathBuf>,
 }
 
 impl Profile {
@@ -148,7 +151,7 @@ impl Profile {
             let values = parse_properties(text)?;
             const KEYS: &[&str] = &[
                 "id", "path", "enabled", "exclude", "preload", "hook", "requires", "after",
-                "before", "mount", "replay", "workshop", "cleanup", "live",
+                "before", "mount", "replay", "workshop", "cleanup", "live", "patch",
             ];
             for key in values.keys() {
                 if !KEYS.contains(&key.as_str()) && !key.starts_with("excludeWhen.") {
@@ -284,6 +287,10 @@ impl Profile {
                 hook,
                 cleanup,
                 live,
+                patch: split_list(value("patch"))
+                    .into_iter()
+                    .map(|entry| file.parent().unwrap_or(Path::new(".")).join(entry))
+                    .collect(),
             })
         };
         parse().map_err(|e| e.at(file))

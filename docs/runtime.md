@@ -33,7 +33,8 @@ A profile is a UTF-8 Java-properties file with one native mod ID. Empty installa
 | `preload` | Native or registered modules required before this profile's sources execute. |
 | `mount` | `false` by default. Opts into publishing common/version file paths through the native virtual filesystem. |
 | `replay` | Opt-in `OnGameBoot`, `OnGameStart`, or `OnLoad` callbacks from this profile's restored source files. |
-| `hook` | A supported compiled Rust integration identifier. Unknown identifiers are refused. A hook can also carry [source patches](#source-patches). |
+| `hook` | A supported compiled Rust integration identifier. Unknown identifiers are refused. A hook's [patch file](#patch-files), when one ships, applies with it. |
+| `patch` | Semicolon-separated [patch files](#patch-files) for this mod, relative to this profile's directory unless absolute. |
 | `cleanup` | Bounded dotted path to an existing upstream callable, such as `Example.cleanup`. It is metadata, not evaluated source. |
 | `live` | `auto`, `client-shared`, or `startup`. Controls whether source restoration is eligible or native startup is required. |
 
@@ -65,13 +66,32 @@ Paths normalize slash, case, and the optional Lua extension. Shared and client s
 
 The first returned value is cached, including nil and false. Tables and closures keep object identity. Circular imports and failed modules do not retry in the same environment. Unrelated healthy profiles can continue, while a required profile's failure propagates to its dependents.
 
-## Source patches
+## Patch files
 
-A compiled hook can declare source patches: exact text edits to named upstream files, made in memory after LuaBuddy reads a file and before the game's compiler sees it. Files on disk stay as published. Patches live with the hook in `profiles/hooks.rs`, so a profile that names the hook gets them with no other setting.
+A patch file holds exact text edits to a mod's own source files. LuaBuddy's Rust patch engine reads it as data and makes the edits in memory after reading each file and before the game's compiler sees it. Files on disk stay as published. Patch files are not LuaBuddy's code: each belongs to one mod, may be written in that mod's language, and only changes the files of the mod whose profile applies it. A bundled one ships beside its profile template; LuaBuddy's Rust code never contains a patch's text.
 
-A patch names a file by its path below `media/lua`, as `exclude` does, and lists edits that each replace one exact piece of text. Every edit must occur exactly once, counting overlapping occurrences. If any edit matches nothing or more than once, or two edits overlap, none of that file's edits are made: the file runs as published, the mod still loads, and the journal records a `mod.unpatched` warning naming the file and the fix that is missing. An applied patch records `mod.patched`, and the mod's `mod.prepared` entry lists the patched files. A patch whose file the profile excludes is skipped silently; exclusions match patch paths ignoring case.
+A mod's patch files come from two places, applied in this order:
 
-Patches apply only to sources LuaBuddy loads, the same scope as every other profile field. A mod the game loads natively, in single player or from a server's mod list, runs unpatched. Keep edits as small as the fix allows, anchored on lines specific enough to identify the code they change, and keep each file's line count so upstream error line numbers stay accurate. A missing or repeated anchor stops the patch; an anchor that still matches once after upstream changed the code around it still applies, so a patch is reviewed again when its mod updates.
+- **Its hook's patch file.** A bundled integration can ship `<hook>.patch` beside the profile templates. It applies whenever a profile names that `hook`, so existing profiles pick up a fix with no edit. Packaging, package verification and installation refuse a patch file that does not parse or that no template's `hook` names, and a template that names `patch=` itself.
+- **The profile's own.** `patch=Fix.patch;More.patch` names files relative to the profile's directory. Use this for your own fixes to mods you run.
+
+A patch file is UTF-8 text of at most 256 KiB. Outside an edit, a line is blank, a `#` comment, `file:` with a path below `media/lua` (as `exclude` names files) that starts a patch, or `reason:` describing it for the journal. A `file:` path starts with `client/` or `shared/` and ends with `.lua`, the only sources LuaBuddy loads. Each edit is a block of whole lines:
+
+```text
+file: client/Example/Tip.lua
+reason: keeps the tip line inside its box
+<<<<<<< find
+    self:drawText(line, 6, self.height - room + 3,
+=======
+    self:drawText(line, 6, top or (self.height - room + 3),
+>>>>>>> replace
+```
+
+The text between the markers is matched exactly, line endings aside: an edit written with plain newlines also fits a file that uses Windows line endings. One file may hold several `file:` patches, each with any number of edits.
+
+Every edit must occur exactly once in its file, counting overlapping occurrences. If any edit matches nothing or more than once, or two edits overlap, none of that patch's edits are made: the file runs as published, the mod still loads, and the journal records a `mod.unpatched` warning naming the file, the patch file and the fix that is missing. A patch file that cannot be read or parsed is reported the same way, and so is a patched file that no longer compiles: LuaBuddy compiles the published file instead, so a mistake in a patch costs only its fix. An applied patch records `mod.patched`, and the mod's `mod.prepared` entry lists the patched files. A patch whose target the profile excludes is skipped silently; exclusions match patch paths ignoring case. `luabuddy profiles` reports patch files that cannot be read or parsed for enabled and queued profiles, the hook's included, from the installed templates and from the checked directory itself when it holds `<hook>.patch` files; whether an edit still matches is known only when the mod's real files load.
+
+Patches apply only to sources LuaBuddy loads, the same scope as every other profile field. A mod the game loads natively, in single player or from a server's mod list, runs unpatched. Keep edits as small as the fix allows, anchored on lines specific enough to identify the code they change, and keep each file's line count so upstream error line numbers stay accurate. A missing or repeated anchor stops the patch; an anchor that still matches once after upstream changed the code around it still applies, so review a patch when its mod updates.
 
 ## Refresh and reload
 

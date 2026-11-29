@@ -3,7 +3,8 @@ use luabuddy_core::lifecycle::{
 };
 use luabuddy_core::profile::parse_properties;
 use luabuddy_core::source::{
-    Generation, Glob, ModuleKey, ModuleRegistry, Owner, Patch, Require, Source, scan_sources,
+    Generation, Glob, ModuleKey, ModuleRegistry, Owner, Patch, Require, Source, patch_files,
+    read_patches, scan_sources,
 };
 use luabuddy_core::{
     ModId, NativeMetadata, Profile, ReplayEvent, ResolvedProfile, SkipReason, read_profiles,
@@ -978,54 +979,215 @@ fn mod_ids_reject_control_characters_and_profiles_have_one_size_limit() {
 
 #[test]
 fn source_patches_make_every_edit_or_none() {
-    const PATCH: Patch = Patch {
-        file: "client/Example/Tip.lua",
-        reason: "test",
-        edits: &[("local a = 1", "local a = 2"), ("draw(a)", "draw(a, b)")],
-    };
-    assert!(PATCH.targets(&source("CLIENT/example/tip.lua")));
-    assert!(!PATCH.targets(&source("client/Example/Other.lua")));
+    let patch = Patch::new(
+        "client/Example/Tip.lua",
+        "test",
+        &[("local a = 1", "local a = 2"), ("draw(a)", "draw(a, b)")],
+    );
+    assert!(patch.targets(&source("CLIENT/example/tip.lua")));
+    assert!(!patch.targets(&source("client/Example/Other.lua")));
     // Edits apply wherever they sit, in any order, leaving the rest byte for byte.
     assert_eq!(
-        PATCH.apply("draw(a)\r\nlocal a = 1\r\n").unwrap(),
+        patch.apply("draw(a)\r\nlocal a = 1\r\n").unwrap(),
         "draw(a, b)\r\nlocal a = 2\r\n"
     );
     // An edit that is missing or ambiguous leaves the file as published.
     assert_eq!(
-        PATCH.apply("local a = 1\n").unwrap_err(),
+        patch.apply("local a = 1\n").unwrap_err(),
         "edit 2 matched nothing instead of once"
     );
     assert_eq!(
-        PATCH.apply("local a = 1\ndraw(a)\ndraw(a)\n").unwrap_err(),
+        patch.apply("local a = 1\ndraw(a)\ndraw(a)\n").unwrap_err(),
         "edit 2 matched more than once instead of once"
     );
-    const OVERLAP: Patch = Patch {
-        file: "client/Example/Tip.lua",
-        reason: "test",
-        edits: &[("a = 1", "a = 3"), ("local a", "local b")],
-    };
+    let overlap = Patch::new("f.lua", "", &[("a = 1", "a = 3"), ("local a", "local b")]);
     assert_eq!(
-        OVERLAP.apply("local a = 1").unwrap_err(),
+        overlap.apply("local a = 1").unwrap_err(),
         "edit 1 overlaps another edit"
     );
-    const EMPTY: Patch = Patch {
-        file: "client/Example/Tip.lua",
-        reason: "test",
-        edits: &[("", "x")],
-    };
+    let empty = Patch::new("f.lua", "", &[("", "x")]);
     assert_eq!(
-        EMPTY.apply("anything").unwrap_err(),
+        empty.apply("anything").unwrap_err(),
         "edit 1 matched nothing instead of once"
     );
     // Overlapping occurrences are still two places the edit could go.
-    const SELF_OVERLAP: Patch = Patch {
-        file: "client/Example/Tip.lua",
-        reason: "test",
-        edits: &[("aba", "x")],
-    };
+    let repeated = Patch::new("f.lua", "", &[("aba", "x")]);
     assert_eq!(
-        SELF_OVERLAP.apply("ababa").unwrap_err(),
+        repeated.apply("ababa").unwrap_err(),
         "edit 1 matched more than once instead of once"
     );
-    assert_eq!(SELF_OVERLAP.apply("éaba").unwrap(), "éx");
+    assert_eq!(repeated.apply("éaba").unwrap(), "éx");
+    // A multi-line edit written with plain newlines still fits a CRLF file.
+    let lines = Patch::new("f.lua", "", &[("a()\nb()", "a()\nc()")]);
+    assert_eq!(
+        lines.apply("x\r\na()\r\nb()\r\n").unwrap(),
+        "x\r\na()\r\nc()\r\n"
+    );
+}
+
+#[test]
+fn patch_files_parse_blocks_and_name_their_mistakes() {
+    let text = "\u{feff}# comment\r\nfile: client\\Example\\Tip.lua\r\nreason: keeps the tip inside\r\n<<<<<<< find\r\n  local a = 1\r\n  draw(a)\r\n=======\r\n  local a = 2\r\n>>>>>>> replace\r\n\r\nfile: shared/Other.lua\r\n<<<<<<< find\r\nold\r\n=======\r\n>>>>>>> replace\r\n";
+    let parsed = Patch::parse(text).unwrap();
+    assert_eq!(
+        parsed,
+        vec![
+            Patch::new(
+                "client/Example/Tip.lua",
+                "keeps the tip inside",
+                &[("  local a = 1\n  draw(a)", "  local a = 2")]
+            ),
+            Patch::new("shared/Other.lua", "", &[("old", "")]),
+        ]
+    );
+    for (text, error) in [
+        ("", "it has no file: line"),
+        ("# only a comment\n", "it has no file: line"),
+        (
+            "<<<<<<< find\na\n=======\nb\n>>>>>>> replace\n",
+            "line 1: an edit needs a file: line before it",
+        ),
+        (
+            "reason: why\n",
+            "line 1: reason: comes after the file: it describes",
+        ),
+        (
+            "file: client/../escape.lua\n",
+            "line 1: file: needs a Lua file below media/lua starting client/ or shared/, such as client/Example/Tip.lua",
+        ),
+        (
+            "file: /abs.lua\n",
+            "line 1: file: needs a Lua file below media/lua starting client/ or shared/, such as client/Example/Tip.lua",
+        ),
+        (
+            "file: client/a.lua\nfile: client/b.lua\n",
+            "line 2: the file: before this one has no edits",
+        ),
+        ("file: client/a.lua\n", "client/a.lua has no edits"),
+        (
+            "file: client/a.lua\nstray\n",
+            "line 2: expected file:, reason:, a # comment or <<<<<<< find",
+        ),
+        (
+            "file: client/a.lua\n<<<<<<< find\nx\n",
+            "line 2: the edit starting here never ends with >>>>>>> replace",
+        ),
+        (
+            "file: client/a.lua\n<<<<<<< find\n=======\ny\n>>>>>>> replace\n",
+            "line 2: the text to find is empty",
+        ),
+        // Paths that name no source LuaBuddy loads could never match.
+        (
+            "file: media/lua/client/A.lua\n",
+            "line 1: file: needs a Lua file below media/lua starting client/ or shared/, such as client/Example/Tip.lua",
+        ),
+        (
+            "file: client/A.txt\n",
+            "line 1: file: needs a Lua file below media/lua starting client/ or shared/, such as client/Example/Tip.lua",
+        ),
+        (
+            "file: client//A.lua\n",
+            "line 1: file: needs a Lua file below media/lua starting client/ or shared/, such as client/Example/Tip.lua",
+        ),
+        // A block missing its end must not swallow the next edit's markers.
+        (
+            "file: client/a.lua\n<<<<<<< find\nold1\n=======\nnew1\n<<<<<<< find\nold2\n=======\nnew2\n>>>>>>> replace\n",
+            "line 6: the edit starting on line 2 needs >>>>>>> replace before this marker",
+        ),
+        (
+            "file: client/a.lua\n<<<<<<< find\nold\n=======\nnew\n=======\n>>>>>>> replace\n",
+            "line 6: the edit starting on line 2 needs >>>>>>> replace before this marker",
+        ),
+        (
+            "file: client/a.lua\n<<<<<<< find\nold\n>>>>>>> replace\n",
+            "line 4: the edit starting on line 2 needs ======= before this marker",
+        ),
+    ] {
+        assert_eq!(Patch::parse(text).unwrap_err(), error, "{text:?}");
+    }
+    // Marker lines may carry trailing spaces; text lines keep theirs.
+    assert_eq!(
+        Patch::parse(
+            "file: shared/a.lua\n<<<<<<< find  \nold \n=======\t\nnew\n>>>>>>> replace \n"
+        )
+        .unwrap(),
+        vec![Patch::new("shared/a.lua", "", &[("old ", "new")])]
+    );
+}
+
+#[test]
+fn a_mods_patch_files_are_its_hooks_then_its_own() {
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+    let root = std::env::temp_dir().join(format!(
+        "luabuddy-patches-{}-{}",
+        std::process::id(),
+        NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+    ));
+    let templates = root.join("templates");
+    let profiles = root.join("profiles");
+    fs::create_dir_all(&templates).unwrap();
+    fs::create_dir_all(&profiles).unwrap();
+    fs::write(
+        templates.join("Example.patch"),
+        "file: client/A.lua\n<<<<<<< find\na\n=======\nb\n>>>>>>> replace\n",
+    )
+    .unwrap();
+    fs::write(
+        profiles.join("Mine.patch"),
+        "file: client/B.lua\n<<<<<<< find\nc\n=======\nd\n>>>>>>> replace\n",
+    )
+    .unwrap();
+    fs::write(profiles.join("Bad.patch"), "file: client/C.lua\n").unwrap();
+    let file = profiles.join("Example.properties");
+    let profile = Profile::parse(
+        &file,
+        "id=Example\nhook=Example\npatch=Mine.patch; Bad.patch\n",
+    )
+    .unwrap();
+    let files = patch_files(&profile, Some(&templates));
+    assert_eq!(
+        files,
+        [
+            templates.join("Example.patch"),
+            profiles.join("Mine.patch"),
+            profiles.join("Bad.patch")
+        ]
+    );
+    let (patches, errors) = read_patches(&files);
+    assert_eq!(
+        patches
+            .iter()
+            .map(|(from, patch)| (from.clone(), patch.file.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            (templates.join("Example.patch"), "client/A.lua"),
+            (profiles.join("Mine.patch"), "client/B.lua")
+        ]
+    );
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].message, "client/C.lua has no edits");
+    assert_eq!(
+        errors[0].path.as_deref(),
+        Some(profiles.join("Bad.patch").as_path())
+    );
+    // Too large, or not text, is refused before parsing.
+    let big = profiles.join("Big.patch");
+    fs::write(&big, vec![b'#'; 256 * 1024 + 1]).unwrap();
+    let binary = profiles.join("Binary.patch");
+    fs::write(&binary, [0xff, 0xfe, 0x00]).unwrap();
+    let (_, errors) = read_patches(&[big, binary, profiles.join("Absent.patch")]);
+    assert_eq!(
+        errors[0].message,
+        "expected a regular patch file of at most 256 KiB"
+    );
+    assert_eq!(errors[1].message, "a patch file must be UTF-8 text");
+    assert_eq!(errors.len(), 3);
+    // A hook without a patch file, or no installed templates, adds nothing.
+    let plain = Profile::parse(&file, "id=Example\nhook=Other\n").unwrap();
+    assert!(patch_files(&plain, Some(&templates)).is_empty());
+    assert_eq!(
+        patch_files(&profile, None),
+        [profiles.join("Mine.patch"), profiles.join("Bad.patch")]
+    );
+    fs::remove_dir_all(&root).unwrap();
 }
