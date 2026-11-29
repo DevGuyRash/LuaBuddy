@@ -61,6 +61,8 @@ pub struct ProfileDiagnostic {
     pub cleanup: Option<String>,
     pub live_policy: Option<crate::profile::LivePolicy>,
     pub activation_limit: Option<String>,
+    #[serde(default)]
+    pub patch: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

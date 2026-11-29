@@ -3,7 +3,6 @@ use crate::{
     lua::{Context, Result, Value, first},
     runtime::{self, Deferred},
 };
-use luabuddy_core::source::Patch;
 
 pub const IDS: &[&str] = &[
     "AllInfo",
@@ -36,31 +35,6 @@ const SETTINGS_ONLY: &[&str] = &[
     "TrueLineOfSight",
     "WalkLootForage",
 ];
-
-/// Source edits a hook makes before its mod's files compile. See [`Patch`].
-pub fn patches(id: &str) -> &'static [Patch] {
-    match id {
-        // Its tooltip line reserves room by growing the height vanilla sets, then
-        // draws at the final height less that room. A wrapper outside it, such as
-        // AllTheInfo's, grows the panel too, so the line landed in that block.
-        // It now draws where its room starts, the height it was handed.
-        "PinyosShelfAware" => &[Patch {
-            file: "client/ShelfAware/SA_Loot.lua",
-            reason: "its loot tooltip line sits in the room it reserved, not over another mod's rows",
-            edits: &[
-                (
-                    "    self.setHeight = function(s, h) return realSetHeight(s, h + extraH) end",
-                    "    local lineY; self.setHeight = function(s, h) lineY = h + 3; return realSetHeight(s, h + extraH) end",
-                ),
-                (
-                    "    self:drawText(line, 6, self.height - extraH + 3,",
-                    "    self:drawText(line, 6, lineY or (self.height - extraH + 3),",
-                ),
-            ],
-        }],
-        _ => &[],
-    }
-}
 
 pub fn after(
     context: &mut Context<'_, '_>,

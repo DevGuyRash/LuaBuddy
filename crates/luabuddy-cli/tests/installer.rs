@@ -287,9 +287,23 @@ fn package_rejects_corruption_and_unlisted_files() {
 
 #[test]
 fn package_template_format_is_checked_before_activation_with_valid_manifest_hashes() {
-    for (name, content) in [
-        ("profiles/metadata.json", "{\"version\":1}\n"),
-        ("profiles/nested/Extra.properties", "id=Extra\n"),
+    for (name, content, error) in [
+        (
+            "profiles/metadata.json",
+            "{\"version\":1}\n",
+            "Unsupported profile template entry",
+        ),
+        (
+            "profiles/nested/Extra.properties",
+            "id=Extra\n",
+            "Unsupported profile template entry",
+        ),
+        // A patch file listed with valid hashes still needs a template naming its hook.
+        (
+            "profiles/Orphan.patch",
+            "file: client/A.lua\n<<<<<<< find\na\n=======\nb\n>>>>>>> replace\n",
+            "has no template with hook=Orphan",
+        ),
     ] {
         let f = Fixture::new();
         f.success(
@@ -320,8 +334,8 @@ fn package_template_format_is_checked_before_activation_with_valid_manifest_hash
             let result = f.command(command, &["--package", f.package.to_str().unwrap()]);
             assert_eq!(result.status.code(), Some(2));
             assert!(
-                String::from_utf8_lossy(&result.stderr)
-                    .contains("Unsupported profile template entry")
+                String::from_utf8_lossy(&result.stderr).contains(error),
+                "{name}: {result:?}"
             );
         }
         assert_eq!(
@@ -1654,4 +1668,121 @@ fn uninstall_does_not_need_the_new_vendor_schema_or_discard_prior_edits() {
             assert!(!fs::read_to_string(&site).unwrap().contains("-agentpath:"));
         }
     }
+}
+
+#[test]
+fn a_mods_patch_file_ships_with_its_hook_and_profiles_reports_bad_ones() {
+    let f = Fixture::new();
+    let edit = "file: client/A.lua\n<<<<<<< find\na\n=======\nb\n>>>>>>> replace\n";
+    fs::write(
+        f.templates.join("Hooked.properties"),
+        "id=Hooked\nhook=Hooked\n",
+    )
+    .unwrap();
+    fs::write(f.templates.join("Hooked.patch"), edit).unwrap();
+    let package = f.root.join("package-patched");
+    f.package(&package);
+    assert_eq!(
+        fs::read_to_string(package.join("profiles/Hooked.patch")).unwrap(),
+        edit
+    );
+    assert_eq!(
+        f.success("verify-package", &["--package", package.to_str().unwrap()])["ok"],
+        true
+    );
+
+    // A patch file belongs to a hook a template names, and must parse.
+    for (name, text, error) in [
+        ("Orphan.patch", edit, "has no template with hook=Orphan"),
+        (
+            "Hooked.properties",
+            "id=Hooked\nhook=Hooked\npatch=Hooked.patch\n",
+            "names patch=; ship Hooked.patch beside it",
+        ),
+        (
+            "Hooked.patch",
+            "file: client/A.lua\n",
+            "client/A.lua has no edits",
+        ),
+    ] {
+        let original = fs::read(f.templates.join(name)).ok();
+        fs::write(f.templates.join(name), text).unwrap();
+        let out = f.root.join(format!("refused-{name}"));
+        let result = f.command(
+            "package",
+            &[
+                "--runtime",
+                f.runtime.to_str().unwrap(),
+                "--profiles-dir",
+                f.templates.to_str().unwrap(),
+                "--out",
+                out.to_str().unwrap(),
+            ],
+        );
+        assert!(!result.status.success());
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains(error),
+            "{name}: {result:?}"
+        );
+        assert!(!out.exists());
+        match original {
+            Some(original) => fs::write(f.templates.join(name), original).unwrap(),
+            None => fs::remove_file(f.templates.join(name)).unwrap(),
+        }
+    }
+
+    // Installed, the hook's file sits with the templates and the profile reaches it.
+    f.success("install", &["--package", package.to_str().unwrap()]);
+    let templates = luabuddy::installed_directories(&f.game).unwrap().templates;
+    assert_eq!(
+        fs::read_to_string(templates.join("Hooked.patch")).unwrap(),
+        edit
+    );
+    f.success("select", &["--mod", "Hooked"]);
+    let listed = f.success("profiles", &[]);
+    assert_eq!(listed["ok"], true);
+    assert_eq!(listed["patchProblems"], json!([]));
+
+    // A user's own patch file is checked as the game would read it.
+    let profile = f.profile_dir().join("Hooked.properties");
+    let text = fs::read_to_string(&profile).unwrap();
+    fs::write(&profile, format!("{text}patch=Mine.patch\n")).unwrap();
+    fs::write(
+        f.profile_dir().join("Mine.patch"),
+        "file: client/B.lua\n<<<<<<< find\nx\n",
+    )
+    .unwrap();
+    let result = f.command("profiles", &[]);
+    assert_eq!(result.status.code(), Some(1));
+    let listed: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(listed["ok"], false);
+    assert_eq!(listed["patchProblems"][0]["stage"], "patch");
+    assert_eq!(
+        listed["patchProblems"][0]["message"],
+        "line 2: the edit starting here never ends with >>>>>>> replace"
+    );
+    assert!(
+        listed["patchProblems"][0]["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("Mine.patch")
+    );
+
+    // A profile queued for the next launch has its patch files checked too.
+    fs::write(&profile, &text).unwrap();
+    let once = f.success("select", &["--mod", "Example", "--once"]);
+    let queued = PathBuf::from(once["profile"]["file"].as_str().unwrap());
+    let queued_text = fs::read_to_string(&queued).unwrap();
+    fs::write(&queued, format!("{queued_text}patch=Missing.patch\n")).unwrap();
+    let result = f.command("profiles", &[]);
+    assert_eq!(result.status.code(), Some(1));
+    let listed: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(listed["queuedForNextLaunch"][0]["id"], "Example");
+    assert_eq!(listed["patchProblems"].as_array().unwrap().len(), 1);
+    assert!(
+        listed["patchProblems"][0]["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("Missing.patch")
+    );
 }

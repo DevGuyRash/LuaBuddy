@@ -2,6 +2,7 @@ use crate::{CoreError, ModId, Profile};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
@@ -54,35 +55,59 @@ pub struct Source {
     pub text: String,
 }
 
+/// The largest patch file a profile may name.
+pub const PATCH_LIMIT: u64 = 256 * 1024;
+
 /// Exact edits to one upstream source file, made in memory before it compiles.
 /// The file on disk is never changed. Each `(find, replace)` edit must occur
 /// exactly once, counting overlapping occurrences; if any edit does not, none
 /// are made and the file runs as published. A matching anchor says nothing about
 /// the code around it, so keep anchors specific.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Eq, PartialEq)]
 pub struct Patch {
     /// Path below `media/lua`, as `exclude` names it, such as `client/Example/Tip.lua`.
-    pub file: &'static str,
+    pub file: String,
     /// What the edits fix, for the journal.
-    pub reason: &'static str,
-    pub edits: &'static [(&'static str, &'static str)],
+    pub reason: String,
+    pub edits: Vec<(String, String)>,
 }
 
 impl Patch {
+    pub fn new(file: &str, reason: &str, edits: &[(&str, &str)]) -> Self {
+        Self {
+            file: file.to_owned(),
+            reason: reason.to_owned(),
+            edits: edits
+                .iter()
+                .map(|(find, replace)| ((*find).to_owned(), (*replace).to_owned()))
+                .collect(),
+        }
+    }
+
     pub fn targets(&self, source: &Source) -> bool {
-        source.name.eq_ignore_ascii_case(self.file)
+        source.name.eq_ignore_ascii_case(&self.file)
     }
 
     pub fn apply(&self, text: &str) -> Result<String, String> {
+        // A file with Windows line endings gets multi-line edits with them too.
+        let crlf = text.contains("\r\n");
+        let lines = |value: &str| {
+            if crlf && !value.contains('\r') {
+                value.replace('\n', "\r\n")
+            } else {
+                value.to_owned()
+            }
+        };
         let mut found = Vec::with_capacity(self.edits.len());
         for (index, (find, replace)) in self.edits.iter().enumerate() {
+            let find = lines(find);
             // Every start, overlapping ones included: "aba" occurs twice in "ababa".
             let at: Vec<usize> = if find.is_empty() {
                 Vec::new()
             } else {
                 text.char_indices()
                     .map(|(at, _)| at)
-                    .filter(|&at| text[at..].starts_with(find))
+                    .filter(|&at| text[at..].starts_with(&find))
                     .take(2)
                     .collect()
             };
@@ -97,7 +122,7 @@ impl Patch {
                     }
                 ));
             }
-            found.push((at[0], at[0] + find.len(), *replace, index));
+            found.push((at[0], at[0] + find.len(), lines(replace), index));
         }
         found.sort_unstable();
         let mut result = String::with_capacity(text.len());
@@ -107,12 +132,191 @@ impl Patch {
                 return Err(format!("edit {} overlaps another edit", index + 1));
             }
             result.push_str(&text[end..start]);
-            result.push_str(replace);
+            result.push_str(&replace);
             end = stop;
         }
         result.push_str(&text[end..]);
         Ok(result)
     }
+
+    /// Reads a patch file's text. Outside a block, a line is blank, a `#`
+    /// comment, `file: path` starting a patch, or `reason: text` for it. Each
+    /// edit is a block of whole lines:
+    ///
+    /// ```text
+    /// <<<<<<< find
+    /// exact text to find
+    /// =======
+    /// its replacement
+    /// >>>>>>> replace
+    /// ```
+    pub fn parse(text: &str) -> Result<Vec<Patch>, String> {
+        enum Block {
+            Outside,
+            Find(usize, Vec<String>),
+            Replace(usize, String, Vec<String>),
+        }
+        const FIND: &str = "<<<<<<< find";
+        const SPLIT: &str = "=======";
+        const REPLACE: &str = ">>>>>>> replace";
+        let mut patches: Vec<Patch> = Vec::new();
+        let mut block = Block::Outside;
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        for (index, line) in text.lines().enumerate() {
+            let number = index + 1;
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            block = match block {
+                Block::Outside => {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() || trimmed.starts_with('#') {
+                        Block::Outside
+                    } else if let Some(file) = trimmed.strip_prefix("file:") {
+                        let file = file.trim().replace('\\', "/");
+                        let lower = file.to_lowercase();
+                        // Only these name a source LuaBuddy loads; anything else could never match.
+                        if !(lower.starts_with("client/") || lower.starts_with("shared/"))
+                            || !lower.ends_with(".lua")
+                            || file
+                                .split('/')
+                                .any(|part| part.is_empty() || part == "." || part == "..")
+                        {
+                            return Err(format!(
+                                "line {number}: file: needs a Lua file below media/lua starting client/ or shared/, such as client/Example/Tip.lua"
+                            ));
+                        }
+                        if patches.last().is_some_and(|patch| patch.edits.is_empty()) {
+                            return Err(format!(
+                                "line {number}: the file: before this one has no edits"
+                            ));
+                        }
+                        patches.push(Patch {
+                            file,
+                            reason: String::new(),
+                            edits: Vec::new(),
+                        });
+                        Block::Outside
+                    } else if let Some(reason) = trimmed.strip_prefix("reason:") {
+                        let Some(patch) = patches.last_mut() else {
+                            return Err(format!(
+                                "line {number}: reason: comes after the file: it describes"
+                            ));
+                        };
+                        patch.reason = reason.trim().to_owned();
+                        Block::Outside
+                    } else if line.trim_end() == FIND {
+                        if patches.is_empty() {
+                            return Err(format!(
+                                "line {number}: an edit needs a file: line before it"
+                            ));
+                        }
+                        Block::Find(number, Vec::new())
+                    } else {
+                        return Err(format!(
+                            "line {number}: expected file:, reason:, a # comment or <<<<<<< find"
+                        ));
+                    }
+                }
+                Block::Find(start, mut lines) => {
+                    // A marker out of place means a block is missing its end; text
+                    // swallowed into an edit would otherwise be spliced into the mod.
+                    if line.trim_end() == SPLIT {
+                        Block::Replace(start, lines.join("\n"), Vec::new())
+                    } else if line.trim_end() == FIND || line.trim_end() == REPLACE {
+                        return Err(format!(
+                            "line {number}: the edit starting on line {start} needs ======= before this marker"
+                        ));
+                    } else {
+                        lines.push(line.to_owned());
+                        Block::Find(start, lines)
+                    }
+                }
+                Block::Replace(start, find, mut lines) => {
+                    if line.trim_end() == FIND || line.trim_end() == SPLIT {
+                        return Err(format!(
+                            "line {number}: the edit starting on line {start} needs >>>>>>> replace before this marker"
+                        ));
+                    } else if line.trim_end() == REPLACE {
+                        if find.is_empty() {
+                            return Err(format!("line {start}: the text to find is empty"));
+                        }
+                        if let Some(patch) = patches.last_mut() {
+                            patch.edits.push((find, lines.join("\n")));
+                        }
+                        Block::Outside
+                    } else {
+                        lines.push(line.to_owned());
+                        Block::Replace(start, find, lines)
+                    }
+                }
+            };
+        }
+        match block {
+            Block::Outside => {}
+            Block::Find(start, _) | Block::Replace(start, _, _) => {
+                return Err(format!(
+                    "line {start}: the edit starting here never ends with >>>>>>> replace"
+                ));
+            }
+        }
+        if patches.is_empty() {
+            return Err("it has no file: line".into());
+        }
+        if patches.last().is_some_and(|patch| patch.edits.is_empty()) {
+            return Err(format!("{} has no edits", patches[patches.len() - 1].file));
+        }
+        Ok(patches)
+    }
+}
+
+/// The patch files that apply to a profile's mod: the one beside its hook's
+/// template, `<hook>.patch` in `templates`, when it exists, then the files the
+/// profile names itself.
+pub fn patch_files(profile: &Profile, templates: Option<&Path>) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    if let (Some(hook), Some(templates)) = (&profile.hook, templates) {
+        let bundled = templates.join(format!("{hook}.patch"));
+        if bundled.is_file() {
+            files.push(bundled);
+        }
+    }
+    files.extend(profile.patch.iter().cloned());
+    files
+}
+
+/// Reads patch files, each a regular file of at most [`PATCH_LIMIT`] bytes,
+/// pairing every patch with the file it came from. One unusable file is
+/// reported without stopping the others.
+pub fn read_patches(files: &[PathBuf]) -> (Vec<(PathBuf, Patch)>, Vec<CoreError>) {
+    let mut patches = Vec::new();
+    let mut errors = Vec::new();
+    for path in files {
+        let read = || -> Result<Vec<Patch>, String> {
+            let limit = || "expected a regular patch file of at most 256 KiB".to_owned();
+            // One handle, checked and then read with a bound, so the file can't
+            // change between the check and the read.
+            let file = fs::File::open(path).map_err(|e| e.to_string())?;
+            let metadata = file.metadata().map_err(|e| e.to_string())?;
+            if !metadata.is_file() || metadata.len() > PATCH_LIMIT {
+                return Err(limit());
+            }
+            let mut bytes = Vec::new();
+            file.take(PATCH_LIMIT + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|e| e.to_string())?;
+            if bytes.len() as u64 > PATCH_LIMIT {
+                return Err(limit());
+            }
+            Patch::parse(
+                &String::from_utf8(bytes)
+                    .map_err(|_| "a patch file must be UTF-8 text".to_owned())?,
+            )
+        };
+        match read() {
+            Ok(found) => patches.extend(found.into_iter().map(|patch| (path.clone(), patch))),
+            Err(message) => errors.push(CoreError::new("patch", message).at(path)),
+        }
+    }
+    (patches, errors)
 }
 
 pub fn scan_sources(

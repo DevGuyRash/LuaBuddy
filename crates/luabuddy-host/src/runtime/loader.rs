@@ -22,7 +22,7 @@ use luabuddy_core::{
         OperationToken, PreparedGeneration, RequestContext,
     },
     resolve,
-    source::{Glob, ModuleKey, Owner, Source, scan_sources},
+    source::{Glob, ModuleKey, Owner, Source, patch_files, read_patches, scan_sources},
 };
 use serde_json::json;
 use std::{
@@ -211,6 +211,7 @@ struct Run<'r> {
 /// Everything the operation reads before it changes anything.
 struct Inputs {
     templates: Vec<Profile>,
+    template_dir: Option<PathBuf>,
     active: BTreeSet<ModId>,
     available: BTreeSet<ModId>,
     discovered: game::Discovered,
@@ -409,6 +410,8 @@ impl Run<'_> {
         }
         Ok(Inputs {
             templates,
+            template_dir: game::property(context, luabuddy_core::property::TEMPLATES)?
+                .map(PathBuf::from),
             active,
             available,
             discovered,
@@ -474,18 +477,50 @@ impl Run<'_> {
         }
         stage(self.session_id, id, "scan", None)?;
         let mut sources = files.sources?;
-        let patched = patch(&profile.profile, &mut sources, &inputs.active)?;
+        let patched = patch(
+            &profile.profile,
+            &mut sources,
+            &inputs.active,
+            inputs.template_dir.as_deref(),
+        )?;
         let bytes: usize = sources.iter().map(|source| source.text.len()).sum();
         let compiling = Instant::now();
         let mut compiled = Vec::new();
+        let mut patched = patched;
         for source in &sources {
             let filename = script_name(&source.filename);
             stage(self.session_id, id, "compile", Some(&source.filename))?;
+            let chunk = match (
+                context.compile(&source.text, &filename),
+                patched.remove(&source.name),
+            ) {
+                (Ok(chunk), Some(change)) => {
+                    patched.insert(source.name.clone(), change);
+                    chunk
+                }
+                (Ok(chunk), None) => chunk,
+                // A patch that breaks the file must not cost the mod: run it as published.
+                (Err(error), Some(change)) => {
+                    log::warn(
+                        "mod.unpatched",
+                        format!(
+                            "Ran {} as published because the edits from {} did not compile: {error}. The mod still loads",
+                            source.name,
+                            change.from.join(", ")
+                        ),
+                    )
+                    .about(id)
+                    .write();
+                    context.compile(&change.published, &filename)?
+                }
+                (Err(error), None) => return Err(error),
+            };
             compiled.push((
                 ModuleKey::new(&source.name).map_err(|e| e.to_string())?,
-                context.compile(&source.text, &filename)?,
+                chunk,
             ));
         }
+        let patched: Vec<&String> = patched.keys().collect();
         for source in &mut sources {
             source.text.clear();
             source.text.shrink_to_fit();
@@ -1252,49 +1287,76 @@ impl Steps {
     }
 }
 
-/// Makes the profile hook's source edits. A patch that no longer applies leaves
-/// its file as published and says so; the mod still loads. Returns the files changed.
+/// Makes the edits in the mod's patch files: its hook's, then its profile's own.
+/// A patch that no longer applies leaves its file as published and says so; the
+/// mod still loads. Returns the files changed.
 fn patch(
     profile: &Profile,
     sources: &mut [Source],
     active: &BTreeSet<ModId>,
-) -> Result<Vec<String>> {
-    let Some(hook) = &profile.hook else {
-        return Ok(Vec::new());
-    };
-    let mut patched = Vec::new();
-    for patch in hooks::patches(hook) {
+    templates: Option<&Path>,
+) -> Result<BTreeMap<String, Patched>> {
+    let files = patch_files(profile, templates);
+    if files.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let (patches, unusable) = read_patches(&files);
+    for error in unusable {
+        log::warn(
+            "mod.unpatched",
+            format!(
+                "Could not use a patch file, so its fixes are missing; the mod still loads: {error}"
+            ),
+        )
+        .about(&profile.id)
+        .write();
+    }
+    let excluded = profile
+        .exclusions(active)
+        .iter()
+        .map(|glob| Glob::parse(&glob.to_lowercase()).map_err(|e| e.to_string()))
+        .collect::<Result<Vec<_>>>()?;
+    let mut patched: BTreeMap<String, Patched> = BTreeMap::new();
+    for (origin, patch) in patches {
+        let from = origin
+            .file_name()
+            .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
         let outcome = match sources.iter_mut().find(|source| patch.targets(source)) {
-            Some(source) => patch.apply(&source.text).map(|text| source.text = text),
-            None => {
-                let excluded = profile
-                    .exclusions(active)
-                    .iter()
-                    .map(|glob| Glob::parse(&glob.to_lowercase()).map_err(|e| e.to_string()))
-                    .collect::<Result<Vec<_>>>()?
-                    .iter()
-                    .any(|glob| glob.matches(&patch.file.to_lowercase()));
-                if excluded {
-                    continue;
-                }
-                Err("the mod no longer has that file".to_owned())
+            Some(source) => patch.apply(&source.text).map(|text| {
+                let published = std::mem::replace(&mut source.text, text);
+                patched
+                    .entry(source.name.clone())
+                    .or_insert_with(|| Patched {
+                        published,
+                        from: Vec::new(),
+                    })
+                    .from
+                    .push(from.clone());
+            }),
+            None if excluded
+                .iter()
+                .any(|glob| glob.matches(&patch.file.to_lowercase())) =>
+            {
+                continue;
             }
+            None => Err("the mod no longer has that file".to_owned()),
+        };
+        let reason = if patch.reason.is_empty() {
+            String::new()
+        } else {
+            format!(": {}", patch.reason)
         };
         match outcome {
             Ok(()) => {
-                log::debug(
-                    "mod.patched",
-                    format!("Patched {} so {}", patch.file, patch.reason),
-                )
-                .about(&profile.id)
-                .write();
-                patched.push(patch.file.to_owned());
+                log::debug("mod.patched", format!("Patched {} with {from}{reason}", patch.file))
+                    .about(&profile.id)
+                    .write();
             }
             Err(why) => log::warn(
                 "mod.unpatched",
                 format!(
-                    "Left {} as published because {why}, so this fix is missing: {}. The mod still loads",
-                    patch.file, patch.reason
+                    "Left {} as published because {why}, so the fix in {from} is missing{reason}. The mod still loads",
+                    patch.file
                 ),
             )
             .about(&profile.id)
@@ -1302,6 +1364,13 @@ fn patch(
         }
     }
     Ok(patched)
+}
+
+/// A source file the mod's patches changed: its published text, kept in case the
+/// patched text does not compile, and the patch files that changed it.
+struct Patched {
+    published: String,
+    from: Vec<String>,
 }
 
 /// Why a mod can't run when something it requires didn't load.
@@ -1348,6 +1417,7 @@ fn discovered(profile: &Profile) -> ModDiagnostic {
             cleanup: profile.cleanup.clone(),
             live_policy: profile.live,
             activation_limit: None,
+            patch: profile.patch.clone(),
         },
     }
 }
@@ -1364,6 +1434,7 @@ fn configuration(profile: &ResolvedProfile) -> ProfileDiagnostic {
         cleanup: profile.profile.cleanup.clone(),
         live_policy: profile.profile.live,
         activation_limit: None,
+        patch: profile.profile.patch.clone(),
     }
 }
 

@@ -274,8 +274,25 @@ fn execute(args: &Arguments) -> Result<Value, String> {
                 luabuddy_core::profile::read_each_profile(&directory).map_err(|e| e.to_string())?;
             let (queued, skipped) =
                 luabuddy_core::selection::queue(&directory).map_err(|e| e.to_string())?;
+            // Patch files are checked as the game reads them, hooks' own included:
+            // the installed templates', and this directory's when it is a catalog.
+            let templates = installed().ok().map(|found| found.templates);
+            let mut patch_problems = Vec::new();
+            for profile in profiles
+                .iter()
+                .chain(&queued)
+                .filter(|profile| profile.enabled)
+            {
+                let mut files = luabuddy_core::source::patch_files(profile, templates.as_deref());
+                for file in luabuddy_core::source::patch_files(profile, Some(&directory)) {
+                    if !files.contains(&file) {
+                        files.push(file);
+                    }
+                }
+                patch_problems.extend(luabuddy_core::source::read_patches(&files).1);
+            }
             Ok(
-                json!({"ok":unreadable.is_empty(), "profiles":profiles,"unreadable":unreadable,"queuedForNextLaunch":queued,"skippedAtNextLaunch":skipped}),
+                json!({"ok":unreadable.is_empty() && patch_problems.is_empty(), "profiles":profiles,"unreadable":unreadable,"patchProblems":patch_problems,"queuedForNextLaunch":queued,"skippedAtNextLaunch":skipped}),
             )
         }
         "diagnostics" => {
