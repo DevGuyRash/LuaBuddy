@@ -75,8 +75,32 @@ pub(crate) fn owned_agent(game: &Path, argument: &str) -> bool {
         .is_some_and(|path| Path::new(path).starts_with(game.join(INSTALL_DIR).join("native")))
 }
 
+/// The Java agent the Python installer, before the native one, loaded LuaBuddy
+/// through. It can be left in Steam's base, and its jar no longer exists.
+fn python_agent(argument: &str) -> bool {
+    let Some((agent, options)) = argument
+        .strip_prefix("-javaagent:")
+        .and_then(|rest| rest.split_once('='))
+    else {
+        return false;
+    };
+    let entry = options
+        .strip_prefix("patches_jar=")
+        .filter(|entry| !entry.contains([',', ';']))
+        .map(|entry| entry.replace('\\', "/"));
+    agent
+        .replace('\\', "/")
+        .rsplit('/')
+        .next()
+        .is_some_and(|name| name.eq_ignore_ascii_case("ZombieBuddy.jar"))
+        && entry.is_some_and(|entry| {
+            entry == "LuaBuddy.jar:luabuddy" || entry.ends_with("/LuaBuddy.jar:luabuddy")
+        })
+}
+
 pub(crate) fn owned_argument(game: &Path, argument: &str) -> bool {
     owned_agent(game, argument)
+        || python_agent(argument)
         || [
             props::CONFIG,
             props::TEMPLATES,
@@ -96,21 +120,42 @@ pub(crate) fn split_integration(game: &Path, mut config: Value) -> (Value, Vec<S
     (config, owned)
 }
 
+/// Steam's base launcher settings without LuaBuddy's arguments. Installers
+/// before the native one wrote their arguments into the base itself, so a base
+/// can still carry them; they are LuaBuddy's, never Steam's or the user's.
+pub(crate) fn steam_settings(game: &Path, base: &Value) -> Value {
+    split_integration(game, base.clone()).0
+}
+
+/// Names the LuaBuddy arguments an older installer left in Steam's base. The
+/// game uses them whenever it starts without the override.
+pub(crate) fn leftover_note(game: &Path, path: &Path, base: &Value) -> Option<String> {
+    let (_, leftovers) = split_integration(game, base.clone());
+    (!leftovers.is_empty()).then(|| {
+        format!(
+            "{} still has arguments an older LuaBuddy installer wrote into it: {}. The override does not use them, but the game does whenever it starts without the override, so remove them from that file.",
+            path.display(),
+            leftovers.join(" ")
+        )
+    })
+}
+
 /// The base launcher settings the override was built from, when known. A
 /// digest from an older record identifies them among the candidates at hand.
 pub(crate) fn recorded_base(
+    game: &Path,
     record: &InstallRecord,
     clean: &Value,
     base: Option<&Value>,
 ) -> Result<Option<Value>> {
     if let Some(data) = &record.base_bytes {
         return serde_json::from_slice(data)
-            .map(Some)
+            .map(|was| Some(steam_settings(game, &was)))
             .map_err(|e| invalid(format!("Invalid recorded base launcher: {e}")));
     }
     for candidate in base.into_iter().chain([clean]) {
         if record.windows_base_digest.as_ref() == Some(&sha256(&json_bytes(candidate)?)) {
-            return Ok(Some(candidate.clone()));
+            return Ok(Some(steam_settings(game, candidate)));
         }
     }
     Ok(None)
@@ -135,10 +180,11 @@ pub(crate) fn launcher_source(
     if record.original_site.is_some() {
         return Ok((clean, true));
     }
-    match (recorded_base(record, &clean, base)?, base) {
-        (Some(was), Some(now)) => Ok((rebase(clean, &was, now), true)),
+    let now = base.map(|base| steam_settings(game, base));
+    match (recorded_base(game, record, &clean, base)?, now) {
+        (Some(was), Some(now)) => Ok((rebase(clean, &was, &now), true)),
         (_, now) => {
-            let unedited = now == Some(&clean);
+            let unedited = now.as_ref() == Some(&clean);
             Ok((clean, unedited))
         }
     }

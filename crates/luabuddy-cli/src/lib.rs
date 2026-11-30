@@ -457,12 +457,18 @@ fn inspect(game: &Path, record: &InstallRecord) -> Result<(Vec<String>, Vec<Stri
     }
     let base_bytes = bytes(&base, METADATA_LIMIT)?;
     let base_config = serde_json::from_slice::<Value>(&base_bytes).ok();
+    let steam = base_config.as_ref().map(|base| steam_settings(game, base));
     let base_changed = match (
         &record.base_bytes,
         &record.windows_base_digest,
         &base_config,
     ) {
-        (Some(saved), _, _) => serde_json::from_slice(saved).ok() != base_config,
+        (Some(saved), _, _) => {
+            serde_json::from_slice::<Value>(saved)
+                .ok()
+                .map(|saved| steam_settings(game, &saved))
+                != steam
+        }
         (None, Some(saved), Some(now)) => *saved != sha256(&json_bytes(now)?),
         (None, Some(_), None) => true,
         (None, None, _) => false,
@@ -476,6 +482,11 @@ fn inspect(game: &Path, record: &InstallRecord) -> Result<(Vec<String>, Vec<Stri
             base.display()
         ));
     }
+    notes.extend(
+        base_config
+            .as_ref()
+            .and_then(|config| leftover_note(game, &base, config)),
+    );
     match optional_bytes(&site, METADATA_LIMIT)?.map(|data| launcher_config(&data, &site)) {
         None => problems.push(format!(
             "Launcher override is missing; run repair: {}",
@@ -509,7 +520,7 @@ fn inspect(game: &Path, record: &InstallRecord) -> Result<(Vec<String>, Vec<Stri
             if record.base_bytes.is_none()
                 && record.windows_base_digest.is_none()
                 && record.original_site.is_none()
-                && base_config.as_ref() != Some(&split_integration(game, config).0)
+                && steam != Some(split_integration(game, config).0)
             {
                 notes.push(format!(
                     "The launcher override differs from Steam's base launcher, and this older installation did not record which settings are yours. If you did not edit it, close the game, remove {} and run repair.",
@@ -671,9 +682,11 @@ pub fn uninstall(game: &Path) -> Result<Value> {
                 Some(original) if source == launcher_config(original, &site)? => {
                     Some(original.clone())
                 }
-                _ if base_config.as_ref() == Some(&source)
+                _ if base_config.as_ref().map(|base| steam_settings(game, base))
+                    == Some(source.clone())
                     || base_config.is_none()
-                        && recorded_base(&record, &source, None)?.as_ref() == Some(&source) =>
+                        && recorded_base(game, &record, &source, None)?.as_ref()
+                            == Some(&source) =>
                 {
                     None
                 }
@@ -681,12 +694,21 @@ pub fn uninstall(game: &Path) -> Result<Value> {
             }
         }
     };
-    let notes = restored.as_ref().map(|_| {
-        format!(
-            "{} stays because it holds your own settings. It replaces Steam's base launcher entirely, so compare them if the game does not start.",
-            site.display()
-        )
-    });
+    let mut notes: Vec<String> = restored
+        .as_ref()
+        .map(|_| {
+            format!(
+                "{} stays because it holds your own settings. It replaces Steam's base launcher entirely, so compare them if the game does not start.",
+                site.display()
+            )
+        })
+        .into_iter()
+        .collect();
+    notes.extend(
+        base_config
+            .as_ref()
+            .and_then(|config| leftover_note(game, &base, config)),
+    );
     let mut changes = vec![Change {
         path: site,
         before: current_site,
@@ -707,6 +729,6 @@ pub fn uninstall(game: &Path) -> Result<Value> {
     });
     let changed = transact(game, &record.profiles, &[], changes, retired)?;
     Ok(
-        json!({"operation":"uninstall", "changed":changed, "profilesPreserved":record.profiles, "modifiedFilesPreserved":retained, "invalidLauncherPreserved":broken_launcher, "invalidJournalPreserved":journal, "notes":Vec::from_iter(notes), "restartRequired":true}),
+        json!({"operation":"uninstall", "changed":changed, "profilesPreserved":record.profiles, "modifiedFilesPreserved":retained, "invalidLauncherPreserved":broken_launcher, "invalidJournalPreserved":journal, "notes":notes, "restartRequired":true}),
     )
 }
