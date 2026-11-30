@@ -1457,6 +1457,114 @@ fn records_without_a_base_keep_working() {
     }
 }
 
+/// Steam's base launcher as installers before the native one left it: with
+/// LuaBuddy's own arguments written into it.
+const LEGACY_BASE: &[u8] = br#"{"mainClass":"missing/InstallerFixture","vmArgs":["-Xmx512m","-Dunrelated=preserve me","-javaagent:other.jar","-Dluabuddy.earlyUI=true","-Dluabuddy.config=/old/profiles","-javaagent:.luabuddy/ZombieBuddy.jar=patches_jar=.luabuddy/LuaBuddy.jar:luabuddy"],"custom":{"value":7}}"#;
+const STEAM_ARGS: [&str; 3] = [
+    "-Xmx512m",
+    "-Dunrelated=preserve me",
+    "-javaagent:other.jar",
+];
+
+/// Asserts the notes are only the one naming every leftover argument in
+/// Steam's base, or none.
+fn leftover_notes(result: &Value, leftover: bool) {
+    let notes = result["notes"].as_array().unwrap();
+    assert_eq!(notes.len(), usize::from(leftover), "{result}");
+    if leftover {
+        let note = notes[0].as_str().unwrap();
+        for argument in [
+            "-Dluabuddy.earlyUI=true",
+            "-Dluabuddy.config=/old/profiles",
+            "ZombieBuddy.jar",
+        ] {
+            assert!(note.contains(argument), "{note}");
+        }
+        assert!(!note.contains("-Xmx512m"), "{note}");
+    }
+}
+
+fn forget_base(f: &Fixture) {
+    let mut record = f.record();
+    record.as_object_mut().unwrap().remove("base_bytes");
+    fs::write(
+        f.game.join(".luabuddy/native-install.json"),
+        serde_json::to_vec(&record).unwrap(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn luabuddy_arguments_left_in_steams_base_are_not_user_settings() {
+    for recorded in [true, false] {
+        let f = Fixture::new();
+        let base = f.game.join("ProjectZomboid64.json");
+        fs::write(&base, LEGACY_BASE).unwrap();
+        f.install();
+        let site = f.site();
+        assert_eq!(unowned_args(&site), STEAM_ARGS);
+        for leftover in ["/old/profiles", "earlyUI", "ZombieBuddy"] {
+            assert!(!site.to_string().contains(leftover), "{leftover}");
+        }
+        if !recorded {
+            forget_base(&f);
+        }
+        let verified = f.success("verify", &[]);
+        assert_eq!(verified["problems"], json!([]));
+        leftover_notes(&verified, true);
+        // Steam rewriting its file without them changes none of its settings.
+        fs::write(&base, br#"{"mainClass":"missing/InstallerFixture","vmArgs":["-Xmx512m","-Dunrelated=preserve me","-javaagent:other.jar"],"custom":{"value":7}}"#).unwrap();
+        let verified = f.success("verify", &[]);
+        assert_eq!(
+            (&verified["problems"], &verified["notes"]),
+            (&json!([]), &json!([]))
+        );
+        fs::write(&base, LEGACY_BASE).unwrap();
+        // Reinstalling finds the override unedited and follows Steam again, so
+        // a Steam update then reaches it.
+        f.install();
+        fs::write(&base, FRESH_BASE).unwrap();
+        f.install();
+        let site = f.site();
+        assert_eq!(site["mainClass"], "updated");
+        assert_eq!(
+            unowned_args(&site),
+            [
+                "-Xmx2g",
+                "-Dunrelated=preserve me",
+                "-javaagent:other.jar",
+                "-Dsteam=new"
+            ]
+        );
+        let verified = f.success("verify", &[]);
+        assert_eq!(
+            (&verified["problems"], &verified["notes"]),
+            (&json!([]), &json!([]))
+        );
+        assert_eq!(fs::read(&base).unwrap(), FRESH_BASE);
+    }
+}
+
+#[test]
+fn uninstall_removes_an_override_that_differs_from_steams_base_only_by_luabuddy() {
+    for recorded in [true, false] {
+        let f = Fixture::new();
+        let base = f.game.join("ProjectZomboid64.json");
+        fs::write(&base, LEGACY_BASE).unwrap();
+        f.install();
+        if !recorded {
+            forget_base(&f);
+        }
+        let removed = f.success("uninstall", &[]);
+        assert!(
+            !f.game.join("ProjectZomboid64.site.json").exists(),
+            "{removed}"
+        );
+        leftover_notes(&removed, true);
+        assert_eq!(fs::read(&base).unwrap(), LEGACY_BASE);
+    }
+}
+
 #[test]
 fn windows_records_with_a_base_digest_follow_a_steam_update() {
     let f = Fixture::new();
