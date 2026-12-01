@@ -91,3 +91,59 @@ Fifteen disposable 42.22.2 clients ran in five interleaved rounds that rotated t
 | Wall time to menu, s | 19.68 (19.57 to 21.21) | 20.59 (19.88 to 21.11) | 19.98 (19.87 to 20.71) |
 
 The startup ranges of `df4d529` and this change do not overlap; this change falls within the no-agent range. The menu-idle difference is about one CPU-second per minute and smaller than the run spread. Software rendering dominates menu CPU in this setup. These clients did not measure world loading, gameplay, a hardware GPU, Windows, or the reported mini PC's power behavior.
+
+## December 1 restoration design
+
+With mods selected, the remaining cost was restoration on the game's thread as a joined world starts. Journals from three real 42.22.2 joins with 31 selected profiles (598 files, 10.2 MB of client and shared Lua) put restoration at 1.76, 1.84 and 2.06 s of wall time, about 1.67 CPU-s on the game's thread. Compiling took 726 to 746 ms, one file after another. Restoring saved Mod Options values took about 560 ms: each of 20 mods that registered settings calls the game's `PZAPI.ModOptions:load`, which reparses the whole `ModOptions.ini`, and a wrapper another mod adds makes each later call cost about 40 ms instead of 11. Running the mods' own code took about 85 ms, translations 52 ms, profile hooks 31 to 85 ms, file mounts 11 ms, and deciding the order about 35 ms. After the last mod, rebuilding the Options page took about 125 ms and writing `diagnostics.json` 45 to 314 ms, most of it waiting for the disk to flush the file.
+
+Five changes move that work off the game's thread or make it cheaper:
+
+- Kahlua's compiler keeps its working state in the objects each compilation creates. Its mutable statics are `FuncState.currentFile` and `currentfullFile`, which are copied only into each prototype's `file` and `filename` and which LuaBuddy overwrites with the chunk's own names, and `LuaCompiler.rewriteEvents`, which only the closure constructor reads. Independent files therefore compile on any attached JVM thread, up to eight at once; each closure is still made on the game's thread. While `rewriteEvents` is on, which the game leaves set after one of its own reloads fails to compile, the loader compiles on the game's thread in `loadstring`'s order instead.
+- While a joined world loads, the background read that already warmed the disk also scans, patches and compiles the selection, on a quarter of the processors (one to four threads). Each compilation is kept under a SHA-256 key of the chunk name and exact text, so the loader reuses what matches and compiles anything that changed; a compilation under way on another thread is awaited rather than repeated. Entering the menu releases them, including from a pass still running for an abandoned join, so a reconnect, which passes through the menu, compiles again while its world loads.
+- Kahlua's lexer reads one character at a time, and `loadstring` feeds it an unbuffered `InputStreamReader`. Both compile paths now buffer that same default-charset decoder over the source's UTF-8 bytes, and the source-metadata stamp resolves its four `Prototype` fields once per file.
+- Translations are read by the game's own parser on the worker threads and added on the game's thread in each mod's turn, read again there if a preload changed the language.
+- The report is still replaced whole by a rename, but is serialized once and flushed to disk on another thread; a failed flush is reported in `console.txt`.
+
+### Graphical world entry, buffered compiler only
+
+Six fresh graphical clients joined an owned vanilla loopback server in three alternating pairs of `9fb5134` and `9fb5134` with only the buffered compiler and field reuse. Each used its own Mesa/Xvfb display, home, cache, ordinary account and character, the same 31 selections, four JVM processors, G1 with a 1728 MiB heap limit, the bundled JVM and `-nosteam`. Each reached the real `OnGameStart` dispatch and a ready world with a player, and loaded the same 27 mods (four IDs were not installed in this setup) from the same 351 files.
+
+| World entry, ms (median and range) | `9fb5134` | Buffered compiler |
+| --- | ---: | ---: |
+| LuaBuddy startup operation | 1,094 (985–1,348) | 842 (830–986) |
+| Game-thread CPU during the operation | 1,038 (942–1,289) | 817 (794–952) |
+| Kahlua compilation and source metadata | 416 (414–542) | 278 (261–309) |
+| From loader intent to ready after the game's dispatch | 1,805 (1,422–1,881) | 1,279 (1,267–1,427) |
+
+Saved Mod Options took 314 ms (247–461) of the baseline operation. A baseline client measured 487 real `OnTick` dispatches at 250 µs median including every listener, of which 7.04 µs was outside the retained dispatcher. Opening the management window took 6.89 ms with 31 selections. The worker-thread design below was not measured in a graphical client.
+
+### Headless restoration, all changes
+
+A headless benchmark starts the real game classes and the production library in the game's JVM (`-Xms512m -Xmx3072m -XX:+UseZGC`), loads the game's base shared and client Lua, and restores a copy of the same 31 profiles, reading the mods in place through links. Without fonts and a renderer, 19 mods finish loading in every arm; the other 12 stop in their own code on missing UI state, identically. The cache was on tmpfs, so disk flushes are excluded. Arms were built from `git archive` of `9fb5134` (`210aae36…`), `0dad959` (worker and ahead-of-time compilation, `ac74fa61…`) and `7b6052d` (adding the buffered compiler, `508f7f72…`), in four rounds per scenario with rotated order, under host load averages of 14 to 25 on 24 CPUs. Background CPU is the whole JVM's from the world's boot to the start of restoration, including the disk read, garbage collection and JIT. Its reconnect rows start a new environment without passing through the menu, so they reuse the first join's compilations; in the game a reconnect passes through the menu and compiles ahead again, so expect first-join figures. Values are medians in ms with ranges.
+
+| 24 cores, 3 s from boot to start | `9fb5134` | `0dad959` | `7b6052d` |
+| --- | ---: | ---: | ---: |
+| Background compile, wall | – | 455 (414–510) | 221 (213–228) |
+| Background CPU | 620 (570–650) | 3,705 (3,350–4,300) | 1,875 (1,710–2,000) |
+| First join, wall | 1,472 (1,422–1,561) | 211 (207–402) | 384 (323–392) |
+| First join, game-thread CPU | 1,425 (1,382–1,528) | 154 (150–337) | 325 (262–326) |
+| Compile on the game's thread | 1,053 (1,018–1,133) | 1.7 | 1.7 |
+| Reconnect, wall | 1,202 (1,175–1,233) | 160 (144–224) | 137 (129–151) |
+| Reconnect, game-thread CPU | 1,179 (1,145–1,215) | 138 (110–201) | 112 (108–114) |
+
+| Four cores (`taskset`, shared with host load), 3 s from boot to start | `9fb5134` | `0dad959` | `7b6052d` |
+| --- | ---: | ---: | ---: |
+| Background compile, wall (one thread) | – | 949 (926–969) | 612 (587–630) |
+| Background CPU | 635 (470–790) | 2,395 (2,250–2,570) | 1,685 (1,510–1,920) |
+| First join, wall | 1,376 (1,282–1,484) | 323 (216–417) | 400 (374–409) |
+| First join, game-thread CPU | 1,298 (1,224–1,384) | 232 (151–318) | 316 (301–323) |
+| Reconnect, wall | 1,095 (1,063–1,159) | 157 (152–207) | 168 (148–171) |
+
+With no time between boot and start, so that the loader races the background pass, the first join took 1,467 ms (1,367–1,569) at `9fb5134` and 400 ms (220–428) at `7b6052d`. The first-join rows of both candidates split into runs near 150 ms and near 320 ms of game-thread CPU; journaled runs put the whole difference in one file, `AreaTasksBootstrap.lua`, inside the game's own `require` and compiler, and only in a benchmark JVM's first restoration. Reconnect rows do not show it. On four cores the background pass adds about 1.05 CPU-s during world loading while the game's thread saves about 1.0 CPU-s after it, so the work moves rather than grows. A no-op **Load now** fell from 347–550 ms to 3–5 ms in an earlier comparison. Steady-state event dispatch is unchanged.
+
+### Designs not taken
+
+- Loading saved Mod Options once per batch: [runtime loading](../runtime.md#interface-and-diagnostics) promises each mod its saved values before its hook and replayed events, and AreaTasks and the NeatUI integrations wrap the game's `load` to migrate values and run callbacks that later profiles observe.
+- A persistent bytecode cache: Kahlua's `Prototype.dump` drops source paths and local-variable names, so tracebacks and the game's debugger would differ; with compilation overlapping the loading screen it would save only background CPU.
+- Restoring earlier during world loading: it breaks the documented `OnGameStart` and `OnCreateUI` timing.
+- Filtering events in generated bytecode: `AGENTS.md` forbids generated Java, and the gain is under 1 µs per event.

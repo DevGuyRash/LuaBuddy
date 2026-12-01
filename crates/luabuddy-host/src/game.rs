@@ -936,31 +936,142 @@ pub fn remove_callbacks(
 
 /// Adds the mod's translations, returning how many entries it supplied.
 pub fn translations(context: &mut Context<'_, '_>, roots: &[PathBuf]) -> Result<usize> {
-    context.jni(|env| {
-        let mut languages: Vec<jni::objects::GlobalRef> = Vec::new();
-        let mut language = env.call_static_method("zombie/core/Translator", "getLanguage", "()Lzombie/core/Language;", &[])?.l()?;
-        let manager = env.get_static_field("zombie/core/Languages", "instance", "Lzombie/core/Languages;")?.l()?;
-        while !language.is_null() && !same_as_any(env, &languages, &language)? {
-            languages.push(env.new_global_ref(&language)?);
-            let base = env.call_method(&language, "base", "()Ljava/lang/String;", &[])?.l()?;
-            language = env.call_method(&manager, "getByName", "(Ljava/lang/String;)Lzombie/core/Language;", &[JValue::Object(&base)])?.l()?;
-        }
-        let fallback = env.call_static_method("zombie/core/Translator", "getDefaultLanguage", "()Lzombie/core/Language;", &[])?.l()?;
-        if !same_as_any(env, &languages, &fallback)? { languages.push(env.new_global_ref(fallback)?); }
-        let maps = env.get_static_field("zombie/core/Translator", "BY_NAME", "Ljava/util/Map;")?.l()?;
-        let keys = env.call_method(&maps, "keySet", "()Ljava/util/Set;", &[])?.l()?;
-        let keys = env.call_method(keys, "toArray", "()[Ljava/lang/Object;", &[])?.l()?;
-        let keys = jni::objects::JObjectArray::from(keys);
-        let identity = env.call_static_method("java/util/function/Function", "identity", "()Ljava/util/function/Function;", &[])?.l()?;
-        let mut prepared = Vec::new();
-        for index in 0..env.get_array_length(&keys)? {
+    let prepared = context.jni(|env| read_translations(env, roots))?;
+    add_translations(context, &prepared)?
+        .ok_or_else(|| "The game's language changed while its translations were read".into())
+}
+
+/// A mod's translations, read and merged by the game's own parser but not yet
+/// added to the game's tables, with the languages they were read for.
+pub struct Translations {
+    languages: Vec<jni::objects::GlobalRef>,
+    sections: Vec<(jni::objects::GlobalRef, jni::objects::GlobalRef)>,
+}
+
+/// Reads the mod's translations with the game's parser. It touches nothing the
+/// game reads, so it runs on any attached thread; adding them stays on the
+/// game's thread, in the mod's own turn.
+pub fn prepare_translations(env: &mut jni::JNIEnv<'_>, roots: &[PathBuf]) -> Result<Translations> {
+    match env.with_local_frame(32, |env| read_translations(env, roots)) {
+        Ok(prepared) => Ok(prepared),
+        Err(error) => Err(crate::lua::failure(env, error)),
+    }
+}
+
+/// The game's translation classes, resolved on the game's thread, where its
+/// class loader is the one in use, for worker threads to read translations with.
+static TRANSLATION_CLASSES: std::sync::OnceLock<Option<[jni::objects::GlobalRef; 2]>> =
+    std::sync::OnceLock::new();
+
+/// Whether translations can be read on other threads. Call it on the game's
+/// thread before handing them work.
+pub fn translation_classes(env: &mut jni::JNIEnv<'_>) -> bool {
+    TRANSLATION_CLASSES
+        .get_or_init(|| {
+            let resolved = env
+                .with_local_frame(4, |env| {
+                    let translator = env.find_class("zombie/core/Translator")?;
+                    let languages = env.find_class("zombie/core/Languages")?;
+                    Ok::<_, jni::errors::Error>([
+                        env.new_global_ref(translator)?,
+                        env.new_global_ref(languages)?,
+                    ])
+                })
+                .ok();
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+            }
+            resolved
+        })
+        .is_some()
+}
+
+/// One of the game's translation classes: the one resolved on the game's
+/// thread when there is one, otherwise looked up here.
+fn translation_class<'local>(
+    env: &mut jni::JNIEnv<'local>,
+    index: usize,
+) -> jni::errors::Result<jni::objects::JClass<'local>> {
+    match TRANSLATION_CLASSES.get().and_then(Option::as_ref) {
+        Some(classes) => Ok(env.new_local_ref(&classes[index])?.into()),
+        None => env.find_class(["zombie/core/Translator", "zombie/core/Languages"][index]),
+    }
+}
+
+/// The game's current language, the languages it falls back to in order, and
+/// its default language, as the game's own translation loader walks them.
+fn languages(env: &mut jni::JNIEnv<'_>) -> jni::errors::Result<Vec<jni::objects::GlobalRef>> {
+    let translator = translation_class(env, 0)?;
+    let manager_class = translation_class(env, 1)?;
+    let mut languages: Vec<jni::objects::GlobalRef> = Vec::new();
+    let mut language = env
+        .call_static_method(&translator, "getLanguage", "()Lzombie/core/Language;", &[])?
+        .l()?;
+    let manager = env
+        .get_static_field(&manager_class, "instance", "Lzombie/core/Languages;")?
+        .l()?;
+    while !language.is_null() && !same_as_any(env, &languages, &language)? {
+        languages.push(env.new_global_ref(&language)?);
+        let base = env
+            .call_method(&language, "base", "()Ljava/lang/String;", &[])?
+            .l()?;
+        language = env
+            .call_method(
+                &manager,
+                "getByName",
+                "(Ljava/lang/String;)Lzombie/core/Language;",
+                &[JValue::Object(&base)],
+            )?
+            .l()?;
+    }
+    let fallback = env
+        .call_static_method(
+            &translator,
+            "getDefaultLanguage",
+            "()Lzombie/core/Language;",
+            &[],
+        )?
+        .l()?;
+    if !same_as_any(env, &languages, &fallback)? {
+        languages.push(env.new_global_ref(fallback)?);
+    }
+    Ok(languages)
+}
+
+fn read_translations(
+    env: &mut jni::JNIEnv<'_>,
+    roots: &[PathBuf],
+) -> jni::errors::Result<Translations> {
+    let languages = languages(env)?;
+    let translator = translation_class(env, 0)?;
+    let maps = env
+        .get_static_field(&translator, "BY_NAME", "Ljava/util/Map;")?
+        .l()?;
+    let keys = env
+        .call_method(&maps, "keySet", "()Ljava/util/Set;", &[])?
+        .l()?;
+    let keys = env
+        .call_method(keys, "toArray", "()[Ljava/lang/Object;", &[])?
+        .l()?;
+    let keys = jni::objects::JObjectArray::from(keys);
+    let identity = env
+        .call_static_method(
+            "java/util/function/Function",
+            "identity",
+            "()Ljava/util/function/Function;",
+            &[],
+        )?
+        .l()?;
+    let mut prepared = Vec::new();
+    for index in 0..env.get_array_length(&keys)? {
+        env.with_local_frame(16, |env| -> jni::errors::Result<()> {
             let section = env.get_object_array_element(&keys, index)?;
             let merged = env.new_object("java/util/LinkedHashMap", "()V", &[])?;
             for language in languages.iter().rev() {
                 for root in roots {
                     env.with_local_frame(16, |env| -> jni::errors::Result<()> {
                         let root = env.new_string(root.to_string_lossy())?;
-                        env.call_static_method("zombie/core/Translator", "tryFillMapFromFile", "(Ljava/lang/String;Ljava/lang/String;Ljava/util/Map;Lzombie/core/Language;Ljava/util/function/Function;)V", &[JValue::Object(&root), JValue::Object(&section), JValue::Object(&merged), JValue::Object(language.as_obj()), JValue::Object(&identity)])?;
+                        env.call_static_method(&translator, "tryFillMapFromFile", "(Ljava/lang/String;Ljava/lang/String;Ljava/util/Map;Lzombie/core/Language;Ljava/util/function/Function;)V", &[JValue::Object(&root), JValue::Object(&section), JValue::Object(&merged), JValue::Object(language.as_obj()), JValue::Object(&identity)])?;
                         Ok(())
                     })?;
                 }
@@ -971,20 +1082,62 @@ pub fn translations(context: &mut Context<'_, '_>, roots: &[PathBuf]) -> Result<
                 env.with_local_frame(16, |env| -> jni::errors::Result<()> {
                     let entry = env.call_method(&iterator, "next", "()Ljava/lang/Object;", &[])?.l()?;
                     let value = env.call_method(&entry, "getValue", "()Ljava/lang/Object;", &[])?.l()?;
-                    let value = env.call_static_method("zombie/core/Translator", "formatFixer", "(Ljava/lang/String;)Ljava/lang/String;", &[JValue::Object(&value)])?.l()?;
+                    let value = env.call_static_method(&translator, "formatFixer", "(Ljava/lang/String;)Ljava/lang/String;", &[JValue::Object(&value)])?.l()?;
                     env.call_method(entry, "setValue", "(Ljava/lang/Object;)Ljava/lang/Object;", &[JValue::Object(&value)])?;
                     Ok(())
                 })?;
             }
             prepared.push((env.new_global_ref(section)?, env.new_global_ref(merged)?));
+            Ok(())
+        })?;
+    }
+    Ok(Translations {
+        languages,
+        sections: prepared,
+    })
+}
+
+/// Adds translations read earlier, returning how many entries they supplied,
+/// or nothing when the game's languages have changed since they were read.
+pub fn add_translations(
+    context: &mut Context<'_, '_>,
+    prepared: &Translations,
+) -> Result<Option<usize>> {
+    context.jni(|env| {
+        let current = languages(env)?;
+        if current.len() != prepared.languages.len() {
+            return Ok(None);
         }
+        for (now, then) in current.iter().zip(&prepared.languages) {
+            if !env.is_same_object(now.as_obj(), then.as_obj())? {
+                return Ok(None);
+            }
+        }
+        let maps = env
+            .get_static_field("zombie/core/Translator", "BY_NAME", "Ljava/util/Map;")?
+            .l()?;
         let mut added = 0;
-        for (section, merged) in prepared {
-            added += env.call_method(merged.as_obj(), "size", "()I", &[])?.i()?.max(0) as usize;
-            let target = env.call_method(&maps, "get", "(Ljava/lang/Object;)Ljava/lang/Object;", &[JValue::Object(section.as_obj())])?.l()?;
-            env.call_method(target, "putAll", "(Ljava/util/Map;)V", &[JValue::Object(merged.as_obj())])?;
+        for (section, merged) in &prepared.sections {
+            added += env
+                .call_method(merged.as_obj(), "size", "()I", &[])?
+                .i()?
+                .max(0) as usize;
+            let target = env
+                .call_method(
+                    &maps,
+                    "get",
+                    "(Ljava/lang/Object;)Ljava/lang/Object;",
+                    &[JValue::Object(section.as_obj())],
+                )?
+                .l()?;
+            env.call_method(
+                target,
+                "putAll",
+                "(Ljava/util/Map;)V",
+                &[JValue::Object(merged.as_obj())],
+            )?;
         }
-        Ok(added)
+        Ok(Some(added))
     })
 }
 

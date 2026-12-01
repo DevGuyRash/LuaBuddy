@@ -5,6 +5,7 @@ mod agent;
 mod bridge;
 mod callables;
 mod classfile;
+mod compile;
 mod download_events;
 mod events;
 mod extensions;

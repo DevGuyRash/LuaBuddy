@@ -1,7 +1,7 @@
 use crate::{CoreError, ModId, ReplayEvent};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -137,22 +137,47 @@ impl DiagnosticReport {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         let result = (|| {
+            let mut text = serde_json::to_vec_pretty(self)
+                .map_err(|e| CoreError::new("diagnostics", e.to_string()).at(&temporary))?;
+            text.push(b'\n');
             let mut file = OpenOptions::new()
                 .create_new(true)
                 .write(true)
                 .open(&temporary)
                 .map_err(|e| CoreError::new("diagnostics", e.to_string()).at(&temporary))?;
-            serde_json::to_writer_pretty(&mut file, self)
-                .map_err(|e| CoreError::new("diagnostics", e.to_string()).at(&temporary))?;
-            file.write_all(b"\n")
-                .and_then(|()| file.sync_all())
+            file.write_all(&text)
                 .map_err(|e| CoreError::new("diagnostics", e.to_string()).at(&temporary))?;
             fs::rename(&temporary, destination)
-                .map_err(|e| CoreError::new("diagnostics", e.to_string()).at(destination))
+                .map_err(|e| CoreError::new("diagnostics", e.to_string()).at(destination))?;
+            Ok(file)
         })();
-        if result.is_err() {
-            let _ = fs::remove_file(&temporary);
+        match result {
+            // Readers see the whole new report from the rename on. Flushing it to
+            // the disk can take a large part of a second on a busy disk, and the
+            // game waits for this thread, so another thread does that.
+            Ok(file) => {
+                let report = |file: std::io::Result<File>, destination: &Path| {
+                    if let Err(error) = file.and_then(|file| file.sync_all()) {
+                        eprintln!(
+                            "[LuaBuddy] {} could not be flushed to the disk: {error}",
+                            destination.display()
+                        );
+                    }
+                };
+                let owned = destination.to_owned();
+                let started = std::thread::Builder::new()
+                    .name("LuaBuddy diagnostics".into())
+                    .spawn(move || report(Ok(file), &owned));
+                // Without a thread, flush the renamed report here rather than not at all.
+                if started.is_err() {
+                    report(File::open(destination), destination);
+                }
+                Ok(())
+            }
+            Err(error) => {
+                let _ = fs::remove_file(&temporary);
+                Err(error)
+            }
         }
-        result
     }
 }

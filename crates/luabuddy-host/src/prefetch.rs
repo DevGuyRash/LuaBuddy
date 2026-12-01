@@ -1,11 +1,14 @@
-//! Reads selected mods' files ahead of loading them.
+//! Reads, and compiles, selected mods' files ahead of loading them.
 //!
 //! Loading reads hundreds of small Lua files while the game waits. On a slow or
 //! busy disk that takes far longer than everything else together, so the files
 //! are read in the background as soon as the game's Lua starts: once for the
-//! menu, and again while a joined world is loading.
+//! menu, and again while a joined world is loading. Compiling them takes most
+//! of what remains, so while a joined world loads they are also compiled, and
+//! the loader then only binds what it finds compiled for the exact same text.
 
 use crate::{game, log, lua::Context, selections};
+use luabuddy_core::property;
 use serde_json::json;
 use std::{
     fs,
@@ -18,6 +21,13 @@ static RUNNING: AtomicBool = AtomicBool::new(false);
 
 /// Failing to read ahead changes nothing but the time loading takes.
 pub fn start(context: &mut Context<'_, '_>) {
+    // Only a multiplayer client restores mods, so only its world compiles them.
+    // Anywhere else, such as the menu, what was compiled is released, even while
+    // a pass from an abandoned join is still running.
+    let client = game::client(context).unwrap_or(false);
+    if !client {
+        crate::compile::clear();
+    }
     if RUNNING.load(Ordering::Relaxed) {
         return;
     }
@@ -32,26 +42,74 @@ pub fn start(context: &mut Context<'_, '_>) {
     let found = (|| {
         let active = game::active(context)?;
         profiles.retain(|profile| !active.contains(&profile.id));
-        game::locate(context, &profiles, &Default::default())
+        game::locate(context, &profiles, &Default::default()).map(|found| (found, active))
     })();
-    let mut roots = match found {
-        Ok(found) => found
-            .metadata
-            .into_values()
-            .flat_map(|metadata| metadata.roots)
-            .collect::<Vec<_>>(),
+    let (found, active) = match found {
+        Ok(found) => found,
         Err(error) => return log::debug("prefetch.skipped", error).write(),
     };
+    let mut roots = found
+        .metadata
+        .values()
+        .flat_map(|metadata| metadata.roots.iter().cloned())
+        .collect::<Vec<_>>();
     roots.sort();
     roots.dedup();
+    let compile = client
+        .then(|| {
+            let vm = context.env.get_java_vm().ok()?;
+            crate::compile::available(context.env).then_some(vm)
+        })
+        .flatten()
+        .map(|vm| {
+            let mods = profiles
+                .into_iter()
+                .filter_map(|profile| {
+                    let roots = found.metadata.get(&profile.id)?.roots.clone();
+                    Some((profile, roots))
+                })
+                .collect::<Vec<_>>();
+            let templates = game::property(context, property::TEMPLATES)
+                .ok()
+                .flatten()
+                .map(PathBuf::from);
+            (vm, mods, active, templates)
+        });
     if roots.is_empty() || RUNNING.swap(true, Ordering::Relaxed) {
         return;
     }
     let spawned = std::thread::Builder::new()
         .name("LuaBuddy prefetch".into())
         .spawn(move || {
+            // Whatever happens below, a later world may read ahead again.
+            struct Done;
+            impl Drop for Done {
+                fn drop(&mut self) {
+                    RUNNING.store(false, Ordering::Relaxed);
+                }
+            }
+            let _done = Done;
             read_all(&roots);
-            RUNNING.store(false, Ordering::Relaxed);
+            if let Some((vm, mods, active, templates)) = compile {
+                let started = Instant::now();
+                let threads = std::thread::available_parallelism()
+                    .map_or(1, |count| usize::from(count) / 4)
+                    .clamp(1, 4);
+                let done =
+                    crate::runtime::precompile(&vm, &mods, &active, templates.as_deref(), threads);
+                log::debug(
+                    "prefetch.compiled",
+                    "Compiled the selected mods' files ahead of loading them",
+                )
+                .took(started.elapsed())
+                .with(json!({
+                    "compiled": done.compiled,
+                    "compiledBefore": done.earlier,
+                    "failed": done.failed,
+                    "threads": threads,
+                }))
+                .write();
+            }
         });
     if let Err(error) = spawned {
         RUNNING.store(false, Ordering::Relaxed);

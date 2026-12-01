@@ -21,6 +21,7 @@ use luabuddy_core::{
         ActivationPermit, Candidate, CleanupDecision, CleanupOutcome, GenerationState, Operation,
         OperationToken, PreparedGeneration, RequestContext,
     },
+    profile::LivePolicy,
     resolve,
     source::{Glob, ModuleKey, Owner, Source, patch_files, read_patches, scan_sources},
 };
@@ -42,6 +43,9 @@ const SLOW_FILE: Duration = Duration::from_millis(20);
 
 /// Threads that read mod files. They wait far more than they compute.
 const READERS: usize = 16;
+
+/// The most threads that compile mod files at once.
+const COMPILERS: usize = 8;
 
 pub fn apply(
     context: &mut Context<'_, '_>,
@@ -141,6 +145,7 @@ fn tracked(
         unreadable: Vec::new(),
         spent: Vec::new(),
         loaded: Vec::new(),
+        translations: BTreeMap::new(),
     };
     let result = run.carry_out(context, token);
     if result.is_err()
@@ -206,6 +211,8 @@ struct Run<'r> {
     /// Selected mods whose code already ran and failed in this environment.
     spent: Vec<ModId>,
     loaded: Vec<ModId>,
+    /// Translations read ahead, added in each mod's shared phase.
+    translations: BTreeMap<ModId, Result<game::Translations>>,
 }
 
 /// Everything the operation reads before it changes anything.
@@ -284,8 +291,11 @@ impl Run<'_> {
                     .is_none_or(|target| profile.profile.id == *target)
             })
             .collect::<Vec<_>>();
+        let direct =
+            crate::compile::available(context.env) && game::translation_classes(context.env);
+        let vm = context.env.get_java_vm().ok().filter(|_| direct);
         let mut candidates = Vec::new();
-        for (profile, files) in wanted.iter().zip(read_files(&wanted, &inputs)) {
+        for (profile, files) in wanted.iter().zip(read_files(&wanted, &inputs, vm.as_ref())) {
             if let Some(candidate) = self.prepare(context, profile, files, &inputs)? {
                 candidates.push(candidate);
             }
@@ -477,28 +487,52 @@ impl Run<'_> {
         }
         stage(self.session_id, id, "scan", None)?;
         let mut sources = files.sources?;
-        let patched = patch(
-            &profile.profile,
-            &mut sources,
-            &inputs.active,
-            inputs.template_dir.as_deref(),
-        )?;
+        if let Some(translations) = files.translations {
+            self.translations.insert(id.clone(), translations);
+        }
+        for (level, event, message) in files.patching.notes {
+            log::record(level, event, message).about(id).write();
+        }
+        let patched = files.patching.result?;
         let bytes: usize = sources.iter().map(|source| source.text.len()).sum();
         let compiling = Instant::now();
         let mut compiled = Vec::new();
         let mut patched = patched;
+        // While the game's event rewriting is on, compile here as it would.
+        let mut chunks = files
+            .compiled
+            .filter(|_| !crate::compile::rewriting(context))
+            .map(Vec::into_iter);
+        let (mut worked, mut reused) = (Duration::ZERO, 0);
         for source in &sources {
             let filename = script_name(&source.filename);
             stage(self.session_id, id, "compile", Some(&source.filename))?;
-            let chunk = match (
-                context.compile(&source.text, &filename),
-                patched.remove(&source.name),
-            ) {
-                (Ok(chunk), Some(change)) => {
-                    patched.insert(source.name.clone(), change);
+            // Compiled already, off this thread; or here, as the game's loader would.
+            let (ready, published) = match chunks.as_mut().and_then(Iterator::next) {
+                Some(Precompiled { chunk, published }) => (Some(chunk), published),
+                None => (None, None),
+            };
+            let mut take = |chunk: crate::compile::Chunk| {
+                worked += chunk.took;
+                (chunk.prototype, chunk.reused)
+            };
+            let first = match ready.map(&mut take) {
+                Some((Ok(prototype), again)) => {
+                    crate::compile::closure(context, &prototype).map(|chunk| (chunk, again))
+                }
+                Some((Err(error), _)) => Err(error),
+                None => context
+                    .compile(&source.text, &filename)
+                    .map(|chunk| (chunk, false)),
+            };
+            let chunk = match (first, patched.remove(&source.name)) {
+                (Ok((chunk, again)), change) => {
+                    if let Some(change) = change {
+                        patched.insert(source.name.clone(), change);
+                    }
+                    reused += usize::from(again);
                     chunk
                 }
-                (Ok(chunk), None) => chunk,
                 // A patch that breaks the file must not cost the mod: run it as published.
                 (Err(error), Some(change)) => {
                     log::warn(
@@ -511,7 +545,13 @@ impl Run<'_> {
                     )
                     .about(id)
                     .write();
-                    context.compile(&change.published, &filename)?
+                    match published.map(&mut take) {
+                        Some((prototype, again)) => {
+                            reused += usize::from(again);
+                            crate::compile::closure(context, &prototype?)?
+                        }
+                        None => context.compile(&change.published, &filename)?,
+                    }
                 }
                 (Err(error), None) => return Err(error),
             };
@@ -534,7 +574,9 @@ impl Run<'_> {
         let timings = BTreeMap::from([
             ("assess".to_owned(), ms(files.assessed)),
             ("scan".to_owned(), ms(files.scanned)),
+            // The game's thread waited this long; workers spent `compileOffThread`.
             ("compile".to_owned(), ms(compiling.elapsed())),
+            ("compileOffThread".to_owned(), ms(worked)),
         ]);
         let cpu = cpu
             .zip(observe::thread_cpu(context))
@@ -549,6 +591,7 @@ impl Run<'_> {
         .took(started.elapsed())
         .with(json!({
             "files": sources.len(),
+            "reused": reused,
             "bytes": bytes,
             "cpuMs": cpu,
             "timingsMs": timings,
@@ -925,7 +968,7 @@ impl Run<'_> {
     }
 
     fn run_shared(
-        &self,
+        &mut self,
         context: &mut Context<'_, '_>,
         permit: &Permit,
         inputs: &Inputs,
@@ -943,8 +986,14 @@ impl Run<'_> {
             Ok(())
         })?;
         stage(self.session_id, id, "translations", None)?;
-        let added = steps.time("translations", || {
-            game::translations(context, &candidate.profile.roots)
+        let prepared = self.translations.remove(id);
+        let added = steps.time("translations", || match prepared {
+            // Read again here if a preload changed the game's language.
+            Some(prepared) => match game::add_translations(context, &prepared?)? {
+                Some(added) => Ok(added),
+                None => game::translations(context, &candidate.profile.roots),
+            },
+            None => game::translations(context, &candidate.profile.roots),
         })?;
         steps.note("translations", json!(added));
         if profile.mount {
@@ -1212,17 +1261,36 @@ impl Run<'_> {
     }
 }
 
-/// What one mod's folders hold, read without touching the game.
+/// What one mod's folders hold, read and compiled without touching the game.
 struct Files {
     eligibility: Result<Eligibility>,
     assessed: Duration,
     sources: Result<Vec<Source>>,
     scanned: Duration,
+    patching: Patching,
+    /// Each source's compilation, in order, when the game's compiler could be
+    /// called from other threads.
+    compiled: Option<Vec<Precompiled>>,
+    /// The mod's translations, read on the same threads.
+    translations: Option<Result<game::Translations>>,
 }
 
-/// Reads every mod's folders at once. The reads mostly wait for the disk, so
-/// waiting for many together takes little longer than waiting for one.
-fn read_files(profiles: &[&ResolvedProfile], inputs: &Inputs) -> Vec<Files> {
+/// One source compiled away from the game's thread.
+struct Precompiled {
+    chunk: crate::compile::Chunk,
+    /// The published text's compilation, made when the patched text failed.
+    published: Option<crate::compile::Chunk>,
+}
+
+/// Reads every mod's folders at once, then compiles every file at once. The
+/// reads mostly wait for the disk, so waiting for many together takes little
+/// longer than waiting for one; the compiler only computes, so its files are
+/// shared out among the processors, largest first.
+fn read_files(
+    profiles: &[&ResolvedProfile],
+    inputs: &Inputs,
+    vm: Option<&jni::JavaVM>,
+) -> Vec<Files> {
     let next = AtomicUsize::new(0);
     let work = || {
         let mut done = Vec::new();
@@ -1231,11 +1299,21 @@ fn read_files(profiles: &[&ResolvedProfile], inputs: &Inputs) -> Vec<Files> {
             let eligibility =
                 activation::assess(&profile.profile, &profile.roots, &inputs.templates);
             let assessed = started.elapsed();
-            let sources = if matches!(eligibility, Ok(Eligibility::Live { .. })) {
+            let live = matches!(eligibility, Ok(Eligibility::Live { .. }));
+            let mut sources = if live {
                 scan_sources(&profile.profile, &profile.roots, &inputs.active)
                     .map_err(|error| error.to_string())
             } else {
                 Ok(Vec::new())
+            };
+            let patching = match &mut sources {
+                Ok(sources) if live => patch(
+                    &profile.profile,
+                    sources,
+                    &inputs.active,
+                    inputs.template_dir.as_deref(),
+                ),
+                _ => Patching::default(),
             };
             done.push((
                 profile.profile.id.clone(),
@@ -1244,6 +1322,9 @@ fn read_files(profiles: &[&ResolvedProfile], inputs: &Inputs) -> Vec<Files> {
                     assessed,
                     sources,
                     scanned: started.elapsed() - assessed,
+                    patching,
+                    compiled: None,
+                    translations: None,
                 },
             ));
         }
@@ -1259,7 +1340,7 @@ fn read_files(profiles: &[&ResolvedProfile], inputs: &Inputs) -> Vec<Files> {
             .flatten()
             .collect()
     });
-    profiles
+    let mut files: Vec<Files> = profiles
         .iter()
         .map(|profile| {
             read.remove(&profile.profile.id).unwrap_or_else(|| Files {
@@ -1267,9 +1348,199 @@ fn read_files(profiles: &[&ResolvedProfile], inputs: &Inputs) -> Vec<Files> {
                 assessed: Duration::ZERO,
                 sources: Ok(Vec::new()),
                 scanned: Duration::ZERO,
+                patching: Patching::default(),
+                compiled: None,
+                translations: None,
             })
         })
-        .collect()
+        .collect();
+    if let Some(vm) = vm {
+        compile_all(vm, profiles, &mut files);
+    }
+    files
+}
+
+/// Compiles every readable source, and reads each mod's translations, on
+/// attached worker threads. Work a worker could not attach for is left to the
+/// game's thread, as before.
+fn compile_all(vm: &jni::JavaVM, profiles: &[&ResolvedProfile], files: &mut [Files]) {
+    // Translations first: they are few, and mostly wait for the disk.
+    let mut jobs: Vec<Job> = Vec::new();
+    for (index, file) in files.iter().enumerate() {
+        if let (Ok(Eligibility::Live { .. }), Ok(_)) = (&file.eligibility, &file.sources) {
+            jobs.push(Job::Translate(index));
+        }
+    }
+    let mut compiles = Vec::new();
+    for (index, file) in files.iter().enumerate() {
+        if let Ok(sources) = &file.sources {
+            for (position, source) in sources.iter().enumerate() {
+                compiles.push((source.text.len(), index, position));
+            }
+        }
+    }
+    compiles.sort_unstable_by(|left, right| right.cmp(left));
+    jobs.extend(
+        compiles
+            .into_iter()
+            .map(|(_, index, position)| Job::Compile(index, position)),
+    );
+    if jobs.is_empty() {
+        return;
+    }
+    let next = AtomicUsize::new(0);
+    let shared: &[Files] = files;
+    let work = || {
+        let mut done = Vec::new();
+        let Ok(mut env) = vm.attach_current_thread() else {
+            return done;
+        };
+        while let Some(&job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+            let index = match job {
+                Job::Translate(index) | Job::Compile(index, _) => index,
+            };
+            let file = &shared[index];
+            match job {
+                Job::Translate(_) => {
+                    let read = game::prepare_translations(&mut env, &profiles[index].roots);
+                    done.push((job, Done::Translated(read)));
+                }
+                Job::Compile(_, position) => {
+                    let Ok(sources) = &file.sources else { continue };
+                    let source = &sources[position];
+                    let filename = script_name(&source.filename);
+                    let chunk = crate::compile::chunk(&mut env, &filename, &source.text);
+                    let published = match (&chunk.prototype, &file.patching.result) {
+                        (Err(_), Ok(patched)) => patched.get(&source.name).map(|change| {
+                            crate::compile::chunk(&mut env, &filename, &change.published)
+                        }),
+                        _ => None,
+                    };
+                    done.push((job, Done::Compiled(Precompiled { chunk, published })));
+                }
+            }
+        }
+        done
+    };
+    let threads = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .clamp(1, COMPILERS)
+        .min(jobs.len());
+    let finished: Vec<(Job, Done)> = std::thread::scope(|scope| {
+        let workers = (0..threads).map(|_| scope.spawn(work)).collect::<Vec<_>>();
+        workers
+            .into_iter()
+            .filter_map(|worker| worker.join().ok())
+            .flatten()
+            .collect()
+    });
+    let mut compiled = BTreeMap::new();
+    for (job, done) in finished {
+        match (job, done) {
+            (Job::Translate(index), Done::Translated(read)) => {
+                files[index].translations = Some(read);
+            }
+            (Job::Compile(index, position), Done::Compiled(chunk)) => {
+                compiled.insert((index, position), chunk);
+            }
+            _ => (),
+        }
+    }
+    for (index, file) in files.iter_mut().enumerate() {
+        let Ok(sources) = &file.sources else { continue };
+        file.compiled = (0..sources.len())
+            .map(|position| compiled.remove(&(index, position)))
+            .collect::<Option<Vec<_>>>();
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Job {
+    Translate(usize),
+    Compile(usize, usize),
+}
+
+enum Done {
+    Translated(Result<game::Translations>),
+    Compiled(Precompiled),
+}
+
+/// Compiles the selected mods' sources while the world loads, before anything
+/// asks for them, keeping the results for the loader. The same reading and
+/// patching runs again when the mods load; a file whose text or name has
+/// changed by then is simply compiled anew. Returns the files compiled now
+/// and those already compiled before.
+/// What one ahead-of-time pass did.
+pub struct AheadOfTime {
+    /// Files compiled now.
+    pub compiled: usize,
+    /// Files compiled by an earlier pass.
+    pub earlier: usize,
+    /// Files that did not compile, or were not reached.
+    pub failed: usize,
+}
+
+pub fn precompile(
+    vm: &jni::JavaVM,
+    mods: &[(Profile, Vec<PathBuf>)],
+    active: &BTreeSet<ModId>,
+    templates: Option<&Path>,
+    threads: usize,
+) -> AheadOfTime {
+    let since = crate::compile::generation();
+    let mut texts = Vec::new();
+    // A mod that only the game's own start loads is never restored.
+    for (profile, roots) in mods
+        .iter()
+        .filter(|(profile, _)| profile.live != Some(LivePolicy::Startup))
+    {
+        let Ok(mut sources) = scan_sources(profile, roots, active) else {
+            continue;
+        };
+        let _ = patch(profile, &mut sources, active, templates);
+        for source in sources {
+            let filename = script_name(&source.filename);
+            let key = crate::compile::key(&filename, &source.text);
+            texts.push((key, filename, source.text));
+        }
+    }
+    let keys: std::collections::HashSet<_> = texts.iter().map(|(key, _, _)| *key).collect();
+    texts.retain(|(key, _, _)| !crate::compile::known(key));
+    let earlier = keys.len().saturating_sub(texts.len());
+    texts.sort_unstable_by_key(|text| std::cmp::Reverse(text.2.len()));
+    let next = AtomicUsize::new(0);
+    let compiled = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..threads.clamp(1, texts.len().max(1)) {
+            scope.spawn(|| {
+                // A daemon never holds up the game's exit.
+                let Ok(mut env) = vm.attach_current_thread_as_daemon() else {
+                    return;
+                };
+                // A return to the menu releases everything; stop compiling then.
+                while crate::compile::generation() == since
+                    && let Some((_, filename, text)) =
+                        texts.get(next.fetch_add(1, Ordering::Relaxed))
+                {
+                    let chunk = crate::compile::chunk(&mut env, filename, text);
+                    if chunk.prototype.is_ok() {
+                        compiled.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+    });
+    // Whatever this selection no longer reads is released, on an attached
+    // thread so that deleting the references needs no attachment each.
+    if vm.attach_current_thread_as_daemon().is_ok() {
+        crate::compile::retain(&keys, since);
+    }
+    let compiled = compiled.into_inner();
+    AheadOfTime {
+        compiled,
+        earlier,
+        failed: texts.len() - compiled,
+    }
 }
 
 #[derive(Default)]
@@ -1293,12 +1564,40 @@ impl Steps {
 
 /// Makes the edits in the mod's patch files: its hook's, then its profile's own.
 /// A patch that no longer applies leaves its file as published and says so; the
-/// mod still loads. Returns the files changed.
+/// mod still loads. Returns the files changed, with the journal entries to write
+/// in order once the mod is prepared on the game's thread.
 fn patch(
     profile: &Profile,
     sources: &mut [Source],
     active: &BTreeSet<ModId>,
     templates: Option<&Path>,
+) -> Patching {
+    let mut notes = Vec::new();
+    let result = patch_sources(profile, sources, active, templates, &mut notes);
+    Patching { result, notes }
+}
+
+/// The outcome of applying a mod's patch files, and what to journal about it.
+struct Patching {
+    result: Result<BTreeMap<String, Patched>>,
+    notes: Vec<(Level, &'static str, String)>,
+}
+
+impl Default for Patching {
+    fn default() -> Self {
+        Self {
+            result: Ok(BTreeMap::new()),
+            notes: Vec::new(),
+        }
+    }
+}
+
+fn patch_sources(
+    profile: &Profile,
+    sources: &mut [Source],
+    active: &BTreeSet<ModId>,
+    templates: Option<&Path>,
+    notes: &mut Vec<(Level, &'static str, String)>,
 ) -> Result<BTreeMap<String, Patched>> {
     let files = patch_files(profile, templates);
     if files.is_empty() {
@@ -1306,14 +1605,13 @@ fn patch(
     }
     let (patches, unusable) = read_patches(&files);
     for error in unusable {
-        log::warn(
+        notes.push((
+            Level::Warn,
             "mod.unpatched",
             format!(
                 "Could not use a patch file, so its fixes are missing; the mod still loads: {error}"
             ),
-        )
-        .about(&profile.id)
-        .write();
+        ));
     }
     let excluded = profile
         .exclusions(active)
@@ -1351,20 +1649,19 @@ fn patch(
             format!(": {}", patch.reason)
         };
         match outcome {
-            Ok(()) => {
-                log::debug("mod.patched", format!("Patched {} with {from}{reason}", patch.file))
-                    .about(&profile.id)
-                    .write();
-            }
-            Err(why) => log::warn(
+            Ok(()) => notes.push((
+                Level::Debug,
+                "mod.patched",
+                format!("Patched {} with {from}{reason}", patch.file),
+            )),
+            Err(why) => notes.push((
+                Level::Warn,
                 "mod.unpatched",
                 format!(
                     "Left {} as published because {why}, so the fix in {from} is missing{reason}. The mod still loads",
                     patch.file
                 ),
-            )
-            .about(&profile.id)
-            .write(),
+            )),
         }
     }
     Ok(patched)

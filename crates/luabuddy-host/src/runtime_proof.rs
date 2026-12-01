@@ -300,6 +300,7 @@ pub fn run(env: &mut JNIEnv<'_>, fixture: &Fixture) -> Result<()> {
             profile_scan_order,
         ),
         ("server isolation", server_isolation),
+        ("compiled ahead and patched sources", compiled_ahead),
     ];
     let groups = checks.len();
     let mut failures = Vec::new();
@@ -602,6 +603,13 @@ fn baseline(env: &mut JNIEnv<'_>, fixture: &Fixture) -> Result<()> {
         "client/Fixture/Ready.lua",
         "libraryClient = (libraryClient or 0) + 1; libraryReady = true",
     )?;
+    // Split a supplementary character across the compiler reader's first buffer.
+    let padding = " ".repeat(8191 - "encodingProbe = [[".len());
+    fixture.module(
+        "Consumer",
+        "shared/Fixture/Encoding.lua",
+        &format!("{padding}encodingProbe = [[🚲 café]]"),
+    )?;
     fixture.module("Consumer", "shared/Fixture/Overlay.lua", "return 42")?;
     fixture.write(
         "mods/Consumer/common/media/lua/shared/Fixture/Overlay.lua",
@@ -653,6 +661,13 @@ fn baseline(env: &mut JNIEnv<'_>, fixture: &Fixture) -> Result<()> {
     fixture.profile("Last", "after=First\n")?;
     let mut context = fresh(env)?;
     trigger(&mut context, "OnGameStart")?;
+    let encoding = context.global("encodingProbe")?;
+    let source = context.string("return [[🚲 café]]")?;
+    let reference = context.call_global("loadstring", &[source])?;
+    let expected = context.call(&reference[0], &[])?;
+    if context.text(&encoding)? != context.text(&expected[0])? {
+        return Err("Restored text differs from native Kahlua at a buffer boundary".into());
+    }
     for name in ["lateImport", "makeNested", "nestedCallback"] {
         let closure = context.global(name)?;
         let filename = context.jni(|env| {
@@ -1221,6 +1236,179 @@ fn native_ordering(env: &mut JNIEnv<'_>, fixture: &Fixture) -> Result<()> {
     println!(
         "PASS initial/runtime native ordering, reciprocal profile/native metadata and preflight-before-mount refusal"
     );
+    Ok(())
+}
+
+fn set_client(env: &mut JNIEnv<'_>, client: bool) -> Result<()> {
+    let field = env
+        .get_static_field_id("zombie/network/GameClient", "client", "Z")
+        .map_err(|e| e.to_string())?;
+    env.set_static_field(
+        "zombie/network/GameClient",
+        field,
+        JValue::Bool(u8::from(client)),
+    )
+    .map_err(|e| e.to_string())
+}
+
+fn set_rewriting(env: &mut JNIEnv<'_>, on: bool) -> Result<()> {
+    let field = env
+        .get_static_field_id("se/krka/kahlua/luaj/compiler/LuaCompiler", "rewriteEvents", "Z")
+        .map_err(|e| e.to_string())?;
+    env.set_static_field(
+        "se/krka/kahlua/luaj/compiler/LuaCompiler",
+        field,
+        JValue::Bool(u8::from(on)),
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// The journal entries with this event, in order.
+fn journal(fixture: &Fixture, event: &str) -> Result<Vec<serde_json::Value>> {
+    let text = std::fs::read_to_string(fixture.root.join("cache/LuaBuddy/journal.jsonl"))
+        .map_err(|e| e.to_string())?;
+    Ok(text
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|entry| entry["event"] == event)
+        .collect())
+}
+
+/// How many of the mod's files its latest preparation found compiled already.
+fn reused(fixture: &Fixture, id: &str) -> Result<u64> {
+    journal(fixture, "mod.prepared")?
+        .iter()
+        .rev()
+        .find(|entry| entry["mod"] == id)
+        .and_then(|entry| entry["data"]["reused"].as_u64())
+        .ok_or_else(|| format!("No mod.prepared entry for {id}"))
+}
+
+/// Sources compiled while the world loads must never outlive their text, and
+/// patched sources must behave as documented whichever thread compiled them.
+fn compiled_ahead(env: &mut JNIEnv<'_>, fixture: &Fixture) -> Result<()> {
+    fixture.clear_profiles()?;
+    fixture.module("Ahead", "client/Ahead/Value.lua", "aheadValue = 1")?;
+    fixture.module("Ahead", "client/Ahead/Other.lua", "aheadOther = true")?;
+    fixture.module(
+        "Mended",
+        "client/Mended/Tip.lua",
+        "mendedTip = 'published'\n",
+    )?;
+    fixture.module(
+        "Mended",
+        "client/Mended/Broken.lua",
+        "mendedBroken = 'published'\n",
+    )?;
+    fixture.write(
+        "config/Mended.patch",
+        "file: client/Mended/Tip.lua\nreason: proof\n<<<<<<< find\nmendedTip = 'published'\n=======\nmendedTip = 'patched'\n>>>>>>> replace\nfile: client/Mended/Broken.lua\n<<<<<<< find\nmendedBroken = 'published'\n=======\nmendedBroken = (\n>>>>>>> replace\n",
+    )?;
+    fixture.profile("Ahead", "")?;
+    fixture.profile("Mended", "patch=Mended.patch\n")?;
+    let compiled_before = journal(fixture, "prefetch.compiled")?.len();
+    let mut context = fresh(env)?;
+    lua(&mut context, "Events.OnGameBoot.Add(function() end)")?;
+    trigger(&mut context, "OnGameBoot")?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while journal(fixture, "prefetch.compiled")?.len() == compiled_before {
+        if std::time::Instant::now() > deadline {
+            return Err("The joined world's boot did not compile the selected sources".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    // An edit after the world started loading must still be what runs.
+    fixture.module("Ahead", "client/Ahead/Value.lua", "aheadValue = 2")?;
+    trigger(&mut context, "OnGameStart")?;
+    lua(
+        &mut context,
+        "assert(LuaBuddy.mods.Ahead == 'loaded', LuaBuddy.mods.Ahead); assert(aheadValue == 2, 'a source edited after compiling ahead ran its old text'); assert(aheadOther); assert(LuaBuddy.mods.Mended == 'loaded', LuaBuddy.mods.Mended); assert(mendedTip == 'patched', 'the patched text must run'); assert(mendedBroken == 'published', 'a patch that does not compile must leave the published text running')",
+    )?;
+    let unpatched = journal(fixture, "mod.unpatched")?;
+    if !unpatched.iter().any(|entry| {
+        entry["mod"] == "Mended"
+            && entry["message"]
+                .as_str()
+                .is_some_and(|text| text.contains("Mended/Broken.lua") && text.contains("did not compile"))
+    }) {
+        return Err("A patch that does not compile was not reported".into());
+    }
+    // Only the edited file and the patched file that does not compile were compiled again.
+    if reused(fixture, "Ahead")? != 1 || reused(fixture, "Mended")? != 1 {
+        return Err(format!(
+            "Compiled-ahead reuse was Ahead {} and Mended {}, expected 1 and 1",
+            reused(fixture, "Ahead")?,
+            reused(fixture, "Mended")?
+        ));
+    }
+    println!("PASS sources compiled while the world loads run only for their exact text, patches included");
+    // A reconnect in the same process reuses what the last load compiled.
+    let mut context = fresh(env)?;
+    trigger(&mut context, "OnGameStart")?;
+    lua(
+        &mut context,
+        "assert(aheadValue == 2 and mendedTip == 'patched' and mendedBroken == 'published')",
+    )?;
+    // Mended's patched file fails again, then its published text is reused.
+    if reused(fixture, "Ahead")? != 2 || reused(fixture, "Mended")? != 2 {
+        return Err("A reconnect did not reuse the earlier compilations".into());
+    }
+    // While the game's event rewriting is on, as it stays after one of the game's
+    // own reloads fails to compile, nothing compiled off the game's thread is
+    // bound. A mod added at run time shows which path compiled it.
+    let off_thread = |id: &str| -> Result<f64> {
+        journal(fixture, "mod.prepared")?
+            .iter()
+            .rev()
+            .find(|entry| entry["mod"] == id)
+            .and_then(|entry| entry["data"]["timingsMs"]["compileOffThread"].as_f64())
+            .ok_or_else(|| format!("No compile timing for {id}"))
+    };
+    fixture.module("Sooner", "client/Sooner/Value.lua", "soonerValue = 1")?;
+    fixture.profile("Sooner", "")?;
+    let (ok, reason) = refresh(&mut context)?;
+    if !ok || off_thread("Sooner")? <= 0.0 {
+        return Err(format!("A mod added at run time was not compiled off the game's thread: {reason}"));
+    }
+    fixture.module("Later", "client/Later/Value.lua", "laterValue = 1")?;
+    fixture.profile("Later", "")?;
+    set_rewriting(context.env, true)?;
+    let added = refresh(&mut context);
+    set_rewriting(context.env, false)?;
+    let (ok, reason) = added?;
+    lua(
+        &mut context,
+        "assert(LuaBuddy.mods.Later == 'loaded', LuaBuddy.mods.Later); assert(laterValue == 1)",
+    )?;
+    if !ok || off_thread("Later")? != 0.0 {
+        return Err(format!(
+            "A source compiled off the game's thread was bound while the game's event rewriting was on: {reason}"
+        ));
+    }
+    println!("PASS while the game's event rewriting is on, sources compile on the game's thread");
+    // Entering the menu releases them too, whatever the client flag still says.
+    let mut context = fresh(env)?;
+    lua(&mut context, "Events.OnMainMenuEnter.Add(function() end)")?;
+    trigger(&mut context, "OnMainMenuEnter")?;
+    let mut context = fresh(env)?;
+    trigger(&mut context, "OnGameStart")?;
+    lua(&mut context, "assert(aheadValue == 2 and mendedTip == 'patched')")?;
+    if reused(fixture, "Ahead")? != 0 || reused(fixture, "Mended")? != 0 {
+        return Err("Compilations outlived the menu's entry".into());
+    }
+    // Returning to the menu releases them.
+    set_client(env, false)?;
+    let mut context = fresh(env)?;
+    lua(&mut context, "Events.OnGameBoot.Add(function() end)")?;
+    trigger(&mut context, "OnGameBoot")?;
+    set_client(env, true)?;
+    let mut context = fresh(env)?;
+    trigger(&mut context, "OnGameStart")?;
+    lua(&mut context, "assert(aheadValue == 2 and mendedTip == 'patched')")?;
+    if reused(fixture, "Ahead")? != 0 || reused(fixture, "Mended")? != 0 {
+        return Err("Compilations outlived a return to the menu".into());
+    }
+    println!("PASS compilations are reused within a process and released at the menu");
     Ok(())
 }
 

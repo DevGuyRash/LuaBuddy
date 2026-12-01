@@ -1,8 +1,8 @@
 use jni::{
     JNIEnv,
     objects::{
-        GlobalRef, JClass, JMethodID, JObject, JObjectArray, JStaticFieldID, JStaticMethodID,
-        JString, JValue,
+        GlobalRef, JClass, JFieldID, JMethodID, JObject, JObjectArray, JStaticFieldID,
+        JStaticMethodID, JString, JValue,
     },
     signature::{JavaType, Primitive, ReturnType},
     sys::jvalue,
@@ -157,6 +157,31 @@ fn instance(env: &mut JNIEnv<'_>, object: &JObject<'_>, class: &GlobalRef) -> bo
 
 pub type Result<T> = std::result::Result<T, String>;
 
+/// Describes a failed JNI call by the Java exception it left pending, which it
+/// clears, or by the error itself when nothing was thrown.
+pub fn failure(env: &mut JNIEnv<'_>, error: jni::errors::Error) -> String {
+    let mut detail = error.to_string();
+    if env.exception_check().unwrap_or(false)
+        && let Ok(cause) = env.exception_occurred()
+    {
+        let _ = env.exception_clear();
+        if let Ok(text) = env
+            .call_method(&cause, "toString", "()Ljava/lang/String;", &[])
+            .and_then(|v| v.l())
+            && let Ok(text) = env.get_string(&JString::from(text))
+        {
+            // The cause says what happened; that something was thrown does not.
+            let text = text.to_string_lossy();
+            detail = text
+                .strip_prefix("se.krka.kahlua.vm.KahluaException: ")
+                .unwrap_or(&text)
+                .to_owned();
+        }
+        let _ = env.exception_clear();
+    }
+    detail
+}
+
 /// The first value a Lua call returned, or nil.
 pub fn first(values: Vec<Value>) -> Value {
     values.into_iter().next().unwrap_or_default()
@@ -261,29 +286,7 @@ impl<'a, 'vm> Context<'a, 'vm> {
     ) -> Result<T> {
         match self.env.with_local_frame(16, action) {
             Ok(value) => Ok(value),
-            Err(error) => {
-                let mut detail = error.to_string();
-                if self.env.exception_check().unwrap_or(false)
-                    && let Ok(cause) = self.env.exception_occurred()
-                {
-                    let _ = self.env.exception_clear();
-                    if let Ok(text) = self
-                        .env
-                        .call_method(&cause, "toString", "()Ljava/lang/String;", &[])
-                        .and_then(|v| v.l())
-                        && let Ok(text) = self.env.get_string(&JString::from(text))
-                    {
-                        // The cause says what happened; that something was thrown does not.
-                        let text = text.to_string_lossy();
-                        detail = text
-                            .strip_prefix("se.krka.kahlua.vm.KahluaException: ")
-                            .unwrap_or(&text)
-                            .to_owned();
-                    }
-                    let _ = self.env.exception_clear();
-                }
-                Err(detail)
-            }
+            Err(error) => Err(failure(self.env, error)),
         }
     }
 
@@ -648,12 +651,25 @@ impl<'a, 'vm> Context<'a, 'vm> {
         self.call(&function, args)
     }
 
+    /// Compiles and binds the text exactly as the game's `loadstring` does. The
+    /// loader's own path is `compile::chunk`; this one serves when that is
+    /// unavailable or the game's event rewriting is on.
     pub fn compile(&mut self, text: &str, filename: &str) -> Result<Value> {
         let environment = self.environment.clone();
         self.jni(|env| {
-            let source = env.new_string(text)?; let filename = env.new_string(filename)?;
-            let closure = env.call_static_method("se/krka/kahlua/luaj/compiler/LuaCompiler", "loadstring", "(Ljava/lang/String;Ljava/lang/String;Lse/krka/kahlua/vm/KahluaTable;)Lse/krka/kahlua/vm/LuaClosure;", &[JValue::Object(&source), JValue::Object(&filename), JValue::Object(environment.object())])?.l()?;
-            let prototype = env.get_field(&closure, "prototype", "Lse/krka/kahlua/vm/Prototype;")?.l()?;
+            let source = env.new_string(text)?;
+            let filename = env.new_string(filename)?;
+            let closure = env
+                .call_static_method(
+                    "se/krka/kahlua/luaj/compiler/LuaCompiler",
+                    "loadstring",
+                    "(Ljava/lang/String;Ljava/lang/String;Lse/krka/kahlua/vm/KahluaTable;)Lse/krka/kahlua/vm/LuaClosure;",
+                    &[JValue::Object(&source), JValue::Object(&filename), JValue::Object(environment.object())],
+                )?
+                .l()?;
+            let prototype = env
+                .get_field(&closure, "prototype", "Lse/krka/kahlua/vm/Prototype;")?
+                .l()?;
             source_metadata(env, &prototype, &filename)?;
             Value::retain(env, closure)
         })
@@ -722,47 +738,60 @@ impl<'a, 'vm> Context<'a, 'vm> {
     }
 }
 
-fn source_metadata(
+/// Names a compiled chunk and every function in it after its file, as the
+/// game's own loader does, so tracebacks and callback owners name the file.
+pub fn source_metadata(
     env: &mut JNIEnv<'_>,
     prototype: &JObject<'_>,
     filename: &JString<'_>,
 ) -> jni::errors::Result<()> {
-    env.set_field(
-        prototype,
-        "filename",
-        "Ljava/lang/String;",
-        JValue::Object(filename),
-    )?;
     let path = env.get_string(filename)?.to_string_lossy().into_owned();
     let file = env.new_string(path.rsplit('/').next().unwrap_or(&path))?;
-    env.set_field(
-        prototype,
-        "file",
-        "Ljava/lang/String;",
-        JValue::Object(&file),
-    )?;
-    if env
-        .get_field(prototype, "name", "Ljava/lang/String;")?
-        .l()?
-        .is_null()
-    {
-        env.set_field(
-            prototype,
-            "name",
-            "Ljava/lang/String;",
-            JValue::Object(filename),
-        )?;
-    }
-    let children = env
-        .get_field(prototype, "prototypes", "[Lse/krka/kahlua/vm/Prototype;")?
-        .l()?;
-    if !children.is_null() {
-        let children = JObjectArray::from(children);
-        for index in 0..env.get_array_length(&children)? {
-            let child = env.get_object_array_element(&children, index)?;
-            let child = env.auto_local(child);
-            source_metadata(env, &child, filename)?;
+    let class = env.get_object_class(prototype)?;
+    let fields = PrototypeFields {
+        filename: env.get_field_id(&class, "filename", "Ljava/lang/String;")?,
+        file: env.get_field_id(&class, "file", "Ljava/lang/String;")?,
+        name: env.get_field_id(&class, "name", "Ljava/lang/String;")?,
+        children: env.get_field_id(&class, "prototypes", "[Lse/krka/kahlua/vm/Prototype;")?,
+    };
+    fields.stamp(env, prototype, filename, &file)
+}
+
+struct PrototypeFields {
+    filename: JFieldID,
+    file: JFieldID,
+    name: JFieldID,
+    children: JFieldID,
+}
+
+impl PrototypeFields {
+    fn stamp(
+        &self,
+        env: &mut JNIEnv<'_>,
+        prototype: &JObject<'_>,
+        filename: &JString<'_>,
+        file: &JString<'_>,
+    ) -> jni::errors::Result<()> {
+        env.set_field_unchecked(prototype, self.filename, JValue::Object(filename))?;
+        env.set_field_unchecked(prototype, self.file, JValue::Object(file))?;
+        let name = env
+            .get_field_unchecked(prototype, self.name, ReturnType::Object)?
+            .l()?;
+        let name = env.auto_local(name);
+        if name.is_null() {
+            env.set_field_unchecked(prototype, self.name, JValue::Object(filename))?;
         }
+        let children = env
+            .get_field_unchecked(prototype, self.children, ReturnType::Object)?
+            .l()?;
+        let children = env.auto_local(JObjectArray::from(children));
+        if !children.is_null() {
+            for index in 0..env.get_array_length(&*children)? {
+                let child = env.get_object_array_element(&*children, index)?;
+                let child = env.auto_local(child);
+                self.stamp(env, &child, filename, file)?;
+            }
+        }
+        Ok(())
     }
-    Ok(())
 }
