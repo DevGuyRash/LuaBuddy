@@ -29,7 +29,7 @@ impl Deferred {
 }
 
 mod loader;
-pub use loader::apply;
+pub use loader::{apply, precompile};
 
 struct Session {
     id: u64,

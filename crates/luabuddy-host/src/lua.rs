@@ -157,6 +157,31 @@ fn instance(env: &mut JNIEnv<'_>, object: &JObject<'_>, class: &GlobalRef) -> bo
 
 pub type Result<T> = std::result::Result<T, String>;
 
+/// Describes a failed JNI call by the Java exception it left pending, which it
+/// clears, or by the error itself when nothing was thrown.
+pub fn failure(env: &mut JNIEnv<'_>, error: jni::errors::Error) -> String {
+    let mut detail = error.to_string();
+    if env.exception_check().unwrap_or(false)
+        && let Ok(cause) = env.exception_occurred()
+    {
+        let _ = env.exception_clear();
+        if let Ok(text) = env
+            .call_method(&cause, "toString", "()Ljava/lang/String;", &[])
+            .and_then(|v| v.l())
+            && let Ok(text) = env.get_string(&JString::from(text))
+        {
+            // The cause says what happened; that something was thrown does not.
+            let text = text.to_string_lossy();
+            detail = text
+                .strip_prefix("se.krka.kahlua.vm.KahluaException: ")
+                .unwrap_or(&text)
+                .to_owned();
+        }
+        let _ = env.exception_clear();
+    }
+    detail
+}
+
 /// The first value a Lua call returned, or nil.
 pub fn first(values: Vec<Value>) -> Value {
     values.into_iter().next().unwrap_or_default()
@@ -261,29 +286,7 @@ impl<'a, 'vm> Context<'a, 'vm> {
     ) -> Result<T> {
         match self.env.with_local_frame(16, action) {
             Ok(value) => Ok(value),
-            Err(error) => {
-                let mut detail = error.to_string();
-                if self.env.exception_check().unwrap_or(false)
-                    && let Ok(cause) = self.env.exception_occurred()
-                {
-                    let _ = self.env.exception_clear();
-                    if let Ok(text) = self
-                        .env
-                        .call_method(&cause, "toString", "()Ljava/lang/String;", &[])
-                        .and_then(|v| v.l())
-                        && let Ok(text) = self.env.get_string(&JString::from(text))
-                    {
-                        // The cause says what happened; that something was thrown does not.
-                        let text = text.to_string_lossy();
-                        detail = text
-                            .strip_prefix("se.krka.kahlua.vm.KahluaException: ")
-                            .unwrap_or(&text)
-                            .to_owned();
-                    }
-                    let _ = self.env.exception_clear();
-                }
-                Err(detail)
-            }
+            Err(error) => Err(failure(self.env, error)),
         }
     }
 
@@ -722,10 +725,23 @@ impl<'a, 'vm> Context<'a, 'vm> {
     }
 }
 
-fn source_metadata(
+/// Names a compiled chunk and every function in it after its file, as the
+/// game's own loader does, so tracebacks and callback owners name the file.
+pub fn source_metadata(
     env: &mut JNIEnv<'_>,
     prototype: &JObject<'_>,
     filename: &JString<'_>,
+) -> jni::errors::Result<()> {
+    let path = env.get_string(filename)?.to_string_lossy().into_owned();
+    let file = env.new_string(path.rsplit('/').next().unwrap_or(&path))?;
+    label(env, prototype, filename, &file)
+}
+
+fn label(
+    env: &mut JNIEnv<'_>,
+    prototype: &JObject<'_>,
+    filename: &JString<'_>,
+    file: &JString<'_>,
 ) -> jni::errors::Result<()> {
     env.set_field(
         prototype,
@@ -733,13 +749,11 @@ fn source_metadata(
         "Ljava/lang/String;",
         JValue::Object(filename),
     )?;
-    let path = env.get_string(filename)?.to_string_lossy().into_owned();
-    let file = env.new_string(path.rsplit('/').next().unwrap_or(&path))?;
     env.set_field(
         prototype,
         "file",
         "Ljava/lang/String;",
-        JValue::Object(&file),
+        JValue::Object(file),
     )?;
     if env
         .get_field(prototype, "name", "Ljava/lang/String;")?
@@ -761,7 +775,7 @@ fn source_metadata(
         for index in 0..env.get_array_length(&children)? {
             let child = env.get_object_array_element(&children, index)?;
             let child = env.auto_local(child);
-            source_metadata(env, &child, filename)?;
+            label(env, &child, filename, file)?;
         }
     }
     Ok(())
