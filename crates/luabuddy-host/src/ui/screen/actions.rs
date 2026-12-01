@@ -337,8 +337,17 @@ impl Screen {
             .ok_or_else(|| format!("{id} isn't one of the supported mods."))?;
         let installed = self.catalog.mods.contains_key(&id);
         let mut items = if installed {
-            // Installed, but needing another supported mod that is not.
+            // Installed, but needing another supported mod that is not. One
+            // already downloaded without that mod in it can't help.
             self.missing_supported(&id)
+                .into_iter()
+                .filter(|item| {
+                    !self
+                        .workshop
+                        .state(*item)
+                        .is_some_and(|state| state.ready())
+                })
+                .collect()
         } else {
             vec![item]
         };
@@ -350,7 +359,7 @@ impl Screen {
             items.extend(found.children.iter().map(|child| child.get()));
         }
         self.workshop.deliver(&items)?;
-        let title = self.supported_view(&id, item, false).title;
+        let title = self.supported_title(&id);
         self.enabling.retain(|enabling| enabling.id != id);
         self.enabling.push(Enabling {
             id,
@@ -360,7 +369,9 @@ impl Screen {
         self.dirty = true;
         Ok((
             Tone::Waiting,
-            format!("Getting {title} from the Workshop..."),
+            format!(
+                "Getting {title} from the Workshop. Keep LuaBuddy open, or open it again, to finish."
+            ),
         ))
     }
 
@@ -429,7 +440,22 @@ impl Screen {
             return Ok(());
         }
         self.enabling.remove(index);
-        self.run(context, Act::Enable(id.clone()))
+        // The player chose Enable minutes ago; this records how it finished.
+        let result = self.enable_installed(context, id);
+        self.reread(context)?;
+        match result {
+            Ok((tone, text)) => {
+                log::info("enable.finished", text.clone()).about(id).write();
+                self.say(tone, text);
+            }
+            Err(error) => {
+                log::error("enable.finished", error.clone())
+                    .about(id)
+                    .write();
+                self.say(Tone::Bad, first_line(&error));
+            }
+        }
+        Ok(())
     }
 
     /// Workshop items of supported mods that this mod needs, directly or

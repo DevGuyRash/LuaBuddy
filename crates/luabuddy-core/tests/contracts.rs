@@ -12,7 +12,7 @@ use luabuddy_core::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -117,6 +117,36 @@ fn java_properties_escapes_continuation_unicode_and_duplicate_keys() {
 }
 
 #[test]
+fn a_publishing_item_and_name_never_limit_where_the_mod_is_found() {
+    let parsed = profile(
+        "LootSenseStorage",
+        "item=3733326180\nname=LootSense: Storage",
+    );
+    assert_eq!(parsed.item, Some(3733326180));
+    assert_eq!(parsed.name.as_deref(), Some("LootSense: Storage"));
+    assert_eq!(parsed.workshop, None);
+}
+
+/// Every bundled template names the Workshop item that publishes its mod and
+/// a name to list it by, so the in-game Supported tab can offer each one.
+#[test]
+fn every_bundled_template_names_its_workshop_item() {
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../profiles");
+    let (templates, errors) = luabuddy_core::profile::read_each_profile(&directory).unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(templates.len(), 28);
+    let mut items = BTreeSet::new();
+    for template in &templates {
+        let item = template
+            .item
+            .unwrap_or_else(|| panic!("{} has no item", template.id));
+        assert!(items.insert(item), "{} repeats item {item}", template.id);
+        assert!(template.name.is_some(), "{} has no name", template.id);
+        assert_eq!(template.workshop, None, "{} limits discovery", template.id);
+    }
+}
+
+#[test]
 fn profile_validation_is_strict_and_rust_hooks_preserve_replay_settings() {
     for settings in [
         "enabled=yes",
@@ -124,6 +154,9 @@ fn profile_validation_is_strict_and_rust_hooks_preserve_replay_settings() {
         "replay=OnTick",
         "workshop=0",
         "workshop=1234567890123456789",
+        "item=0",
+        "item=abc",
+        "item=1234567890123456789",
         "unknown=true",
         "excludeWhen.=x",
         "hook=bad/path",

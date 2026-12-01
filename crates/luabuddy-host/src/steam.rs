@@ -1040,16 +1040,15 @@ fn open_existing(path: &Path) -> Result<Library> {
     Ok(library.into())
 }
 
-#[cfg(all(windows, target_arch = "x86_64"))]
+#[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
 fn open_existing(path: &Path) -> Result<Library> {
-    if !path.is_absolute() {
-        return Err(SteamError(
-            "Steam library path must be the absolute path of the game's loaded library".into(),
-        ));
-    }
-    // Takes a reference to the module the game already loaded, without loading
-    // a library or running its initialization.
-    libloading::os::windows::Library::open_already_loaded(path)
+    // Windows finds a loaded module by its name wherever the game loaded it
+    // from. This takes a reference to that module without loading a library
+    // or running its initialization.
+    let name = path.file_name().ok_or_else(|| {
+        SteamError("Steam library path must name the game's loaded library".into())
+    })?;
+    libloading::os::windows::Library::open_already_loaded(name)
         .map(Into::into)
         .map_err(|e| {
             SteamError(format!(
@@ -1060,7 +1059,7 @@ fn open_existing(path: &Path) -> Result<Library> {
 
 #[cfg(not(any(
     all(target_os = "linux", target_arch = "x86_64"),
-    all(windows, target_arch = "x86_64")
+    all(windows, target_arch = "x86_64", target_env = "msvc")
 )))]
 fn open_existing(_path: &Path) -> Result<Library> {
     Err(SteamError(
@@ -1231,7 +1230,7 @@ impl Api {
     }
 
     /// # Safety
-    /// `T` must be the exact packed callback struct for `callback` in this ABI.
+    /// `T` must be the exact callback struct for `callback` in this platform's ABI.
     /// Every field must accept all possible byte patterns and `value` must be live.
     unsafe fn call_result<T>(&self, call: u64, callback: i32, value: &mut T) -> Result<()> {
         let mut failed = false;

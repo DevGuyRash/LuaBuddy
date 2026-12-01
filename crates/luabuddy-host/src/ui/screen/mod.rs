@@ -355,10 +355,32 @@ impl Screen {
                 Progress::Items => self.dirty = true,
                 Progress::Status(text) => self.say(Tone::Waiting, text),
                 Progress::Failed(text) => self.say(Tone::Bad, text),
-                Progress::Undelivered(text) => {
-                    let stopped = std::mem::take(&mut self.enabling)
+                Progress::Undelivered(item, text) => {
+                    // Only the mods waiting for the failed item stop, with what
+                    // was still queued for them.
+                    let (stopped, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.enabling)
                         .into_iter()
-                        .map(|enabling| self.catalog.title(&enabling.id))
+                        .partition(|enabling| {
+                            item.is_some_and(|item| enabling.items.contains(&item))
+                        });
+                    self.enabling = kept;
+                    for enabling in &stopped {
+                        let still_needed = self
+                            .enabling
+                            .iter()
+                            .flat_map(|other| other.items.iter().copied())
+                            .collect::<BTreeSet<_>>();
+                        let unneeded = enabling
+                            .items
+                            .iter()
+                            .copied()
+                            .filter(|item| !still_needed.contains(item))
+                            .collect::<Vec<_>>();
+                        self.workshop.dequeue(&unneeded);
+                    }
+                    let stopped = stopped
+                        .into_iter()
+                        .map(|enabling| self.supported_title(&enabling.id))
                         .collect::<Vec<_>>();
                     self.say(
                         Tone::Bad,
@@ -371,12 +393,17 @@ impl Screen {
                     self.dirty = true;
                 }
                 Progress::Delivered(id) if self.enabling.iter().any(|e| e.items.contains(&id)) => {
-                    self.rescan_catalog(context)?;
                     let mut finished = Vec::new();
                     for enabling in &mut self.enabling {
                         if enabling.items.remove(&id) && enabling.items.is_empty() {
                             finished.push(enabling.id.clone());
                         }
+                    }
+                    if let Err(error) = self.rescan_catalog(context) {
+                        self.enabling
+                            .retain(|enabling| !finished.contains(&enabling.id));
+                        self.say(Tone::Bad, first_line(&error));
+                        continue;
                     }
                     for id in finished {
                         self.finish_enabling(context, &id)?;
@@ -611,7 +638,7 @@ impl Screen {
             .collect()
     }
 
-    fn supported_view(&self, id: &ModId, item: u64, detailed: bool) -> SupportedView {
+    fn supported_view(&self, id: &ModId, item: u64) -> SupportedView {
         let found = self.workshop.supported_item(item);
         let state = self.workshop.state(item);
         let delivery = if self.workshop.delivering() == Some(item) {
@@ -620,26 +647,18 @@ impl Screen {
             } else {
                 model::Delivery::Subscribing
             })
-        } else if self.workshop.queued(item) || self.is_enabling(id) {
+        } else if self.workshop.queued(item) {
             Some(model::Delivery::Waiting)
+        } else if self.is_enabling(id) {
+            // Its own item arrived; what it needs has not.
+            Some(model::Delivery::Requirements)
         } else {
             None
-        };
-        let notes = if detailed {
-            self.live
-                .templates
-                .iter()
-                .find(|template| &template.id == id)
-                .and_then(|template| luabuddy_core::profile::read_text(&template.file).ok())
-                .map(|text| template_notes(&text))
-                .unwrap_or_default()
-        } else {
-            Vec::new()
         };
         SupportedView {
             id: id.clone(),
             item,
-            title: found.map_or_else(|| id.to_string(), |found| found.title.clone()),
+            title: self.supported_title(id),
             description: found
                 .map(|found| found.description.clone())
                 .unwrap_or_default(),
@@ -648,8 +667,28 @@ impl Screen {
             asking: found.is_none() && self.workshop.reading_supported(),
             state,
             delivery,
-            notes,
         }
+    }
+
+    /// The game's name for an installed mod, else the template's, else Steam's.
+    pub(super) fn supported_title(&self, id: &ModId) -> String {
+        if self.catalog.mods.contains_key(id) {
+            return self.catalog.title(id);
+        }
+        let template = self
+            .live
+            .templates
+            .iter()
+            .find(|template| &template.id == id);
+        template
+            .and_then(|template| template.name.clone())
+            .or_else(|| {
+                template
+                    .and_then(|template| template.item)
+                    .and_then(|item| self.workshop.supported_item(item))
+                    .map(|found| found.title.clone())
+            })
+            .unwrap_or_else(|| id.to_string())
     }
 
     // ---- Showing it ----
@@ -811,10 +850,13 @@ impl Screen {
             .iter()
             .filter(|(id, _)| self.catalog.mods.contains_key(id))
             .count();
-        self.summary = (
-            Tone::Muted,
-            format!("{} supported, {installed} installed", supported.len()),
-        );
+        // While folders are read, the summary keeps saying so.
+        if self.catalog.progress().is_none() {
+            self.summary = (
+                Tone::Muted,
+                format!("{} supported, {installed} installed", supported.len()),
+            );
+        }
         let mut rows = Vec::new();
         for (id, item) in supported {
             // The list has no sections to say a mod's state, so each row says it.
@@ -833,7 +875,7 @@ impl Screen {
                     },
                 });
             } else {
-                let view = self.supported_view(&id, item, false);
+                let view = self.supported_view(&id, item);
                 if !filter.is_empty() && !view.matches(&filter) {
                     continue;
                 }
@@ -993,7 +1035,7 @@ impl Screen {
                         model::mod_document(&view, world)
                     }
                     Some((id, item)) => {
-                        let view = self.supported_view(&id, item, true);
+                        let view = self.supported_view(&id, item);
                         menu = model::supported_menu(&view, world);
                         primary = model::primary(&menu);
                         model::supported_document(&view, world)
@@ -1070,7 +1112,7 @@ impl Screen {
                 Block::Text(
                     Tone::Normal,
                     if self.live.world.steam {
-                        "Mods LuaBuddy knows how to load. Choose one you don't have and press Enable: LuaBuddy subscribes to it, downloads it and turns it on. Steam keeps it updated, and LuaBuddy needs nothing new when it does."
+                        "Mods LuaBuddy knows how to load. Choose one you don't have and press Enable: LuaBuddy subscribes to it, downloads it and turns it on. Steam keeps it updated. Keep this window open, or open it again, until it finishes."
                     } else {
                         "Mods LuaBuddy knows how to load. Subscribe to one on its Workshop page, then choose Tools > Look for new mods and turn it on here."
                     }
@@ -1684,15 +1726,6 @@ impl Unread {
 /// The last part of a path, whichever separator it uses.
 fn last_component(path: &str) -> &str {
     path.rsplit(['/', '\\']).next().unwrap_or(path)
-}
-
-/// The comment lines of a profile, which say how LuaBuddy runs its mod.
-fn template_notes(text: &str) -> Vec<String> {
-    text.lines()
-        .filter_map(|line| line.trim_start().strip_prefix('#'))
-        .map(|line| line.trim().to_owned())
-        .filter(|line| !line.is_empty())
-        .collect()
 }
 
 fn note(text: &str) -> Row<Key> {

@@ -61,6 +61,8 @@ pub struct Workshop {
     queue: VecDeque<u64>,
     /// Queued items that were ready already, reported as delivered at the next poll.
     ready: Vec<u64>,
+    /// The item the queue last tried to start, named when starting it fails.
+    last_started: Option<u64>,
     /// Details of the items behind the Supported list, read once.
     supported: Vec<steam::WorkshopItem>,
     supported_unread: Vec<steam::ItemId>,
@@ -74,8 +76,8 @@ pub enum Progress {
     Status(String),
     Delivered(u64),
     Failed(String),
-    /// A subscription or download failed; nothing waiting after it was started.
-    Undelivered(String),
+    /// The subscription or download of this item failed. The rest of the queue stays.
+    Undelivered(Option<u64>, String),
 }
 
 impl Workshop {
@@ -102,6 +104,7 @@ impl Workshop {
             delivery: None,
             queue: VecDeque::new(),
             ready: Vec::new(),
+            last_started: None,
             supported: Vec::new(),
             supported_unread: Vec::new(),
             supported_query: None,
@@ -392,10 +395,16 @@ impl Workshop {
         self.queue.contains(&id)
     }
 
+    /// Leaves items no one waits for any longer out of the queue.
+    pub fn dequeue(&mut self, ids: &[u64]) {
+        self.queue.retain(|id| !ids.contains(id));
+    }
+
     fn start_next(&mut self) -> Result<()> {
         while self.delivery.is_none()
             && let Some(id) = self.queue.pop_front()
         {
+            self.last_started = Some(id);
             let item = steam::ItemId::new(id).map_err(|error| error.to_string())?;
             let state = self
                 .steam()?
@@ -452,14 +461,18 @@ impl Workshop {
             self.fail(error, &mut progress);
             progress.push(Progress::Items);
         }
-        if let Err(error) = self
-            .poll_delivery(&mut progress)
-            .and_then(|()| self.start_next())
-        {
+        let failed = self.delivering();
+        if let Err(error) = self.poll_delivery(&mut progress) {
             self.delivery = None;
-            self.queue.clear();
             crate::log::error("workshop.delivery", error.clone()).write();
-            progress.push(Progress::Undelivered(error));
+            progress.push(Progress::Undelivered(failed, error));
+            progress.push(Progress::Items);
+        }
+        while let Err(error) = self.start_next() {
+            // The item that could not start has left the queue; the next may.
+            self.delivery = None;
+            crate::log::error("workshop.delivery", error.clone()).write();
+            progress.push(Progress::Undelivered(self.last_started, error));
             progress.push(Progress::Items);
         }
         progress

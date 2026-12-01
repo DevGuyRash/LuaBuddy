@@ -131,6 +131,9 @@ pub struct Profile {
     /// list subscribes to. Unlike `workshop`, it never limits where the mod is found.
     #[serde(default)]
     pub item: Option<u64>,
+    /// How lists name the mod before it is installed; afterwards the game's own name is used.
+    #[serde(default)]
+    pub name: Option<String>,
     pub requires: Vec<ModId>,
     pub after: Vec<ModId>,
     pub before: Vec<ModId>,
@@ -155,7 +158,8 @@ impl Profile {
             let values = parse_properties(text)?;
             const KEYS: &[&str] = &[
                 "id", "path", "enabled", "exclude", "preload", "hook", "requires", "after",
-                "before", "mount", "replay", "workshop", "item", "cleanup", "live", "patch",
+                "before", "mount", "replay", "workshop", "item", "name", "cleanup", "live",
+                "patch",
             ];
             for key in values.keys() {
                 if !KEYS.contains(&key.as_str()) && !key.starts_with("excludeWhen.") {
@@ -281,6 +285,9 @@ impl Profile {
                 path: relative("path"),
                 workshop,
                 item,
+                name: Some(value("name"))
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_owned),
                 requires: ids("requires")?,
                 after: ids("after")?,
                 before: ids("before")?,
