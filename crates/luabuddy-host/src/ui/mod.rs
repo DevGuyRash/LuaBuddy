@@ -135,13 +135,16 @@ fn with_screen<T>(action: impl FnOnce(&mut Screen) -> Result<T>) -> Result<Optio
     };
     let session = screen.session;
     let result = action(&mut screen);
-    if !screen.closed {
-        UI.with_borrow_mut(|ui| {
-            if let Some(ui) = ui.as_mut().filter(|ui| ui.session == session) {
+    UI.with_borrow_mut(|ui| {
+        if let Some(ui) = ui.as_mut().filter(|ui| ui.session == session) {
+            if !screen.closed {
                 ui.screen = Some(screen);
+            } else if let Some(unfinished) = screen.unfinished() {
+                // The next window finishes what this one started.
+                ui.carried = Some(unfinished);
             }
-        });
-    }
+        }
+    });
     result.map(Some)
 }
 

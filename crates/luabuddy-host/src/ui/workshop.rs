@@ -10,7 +10,7 @@ use crate::{
 };
 use serde_json::json;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, VecDeque},
     time::{Duration, Instant},
 };
 
@@ -57,6 +57,16 @@ pub struct Workshop {
     reading: Option<Reading>,
     typed: Option<(String, Instant)>,
     delivery: Option<Delivery>,
+    /// Items waiting for their turn to be delivered, in order.
+    queue: VecDeque<u64>,
+    /// Queued items that were ready already, reported as delivered at the next poll.
+    ready: Vec<u64>,
+    /// The item the queue last tried to start, named when starting it fails.
+    last_started: Option<u64>,
+    /// Details of the items behind the Supported list, read once.
+    supported: Vec<steam::WorkshopItem>,
+    supported_unread: Vec<steam::ItemId>,
+    supported_query: Option<steam::Query>,
     pub problem: Option<String>,
 }
 
@@ -66,16 +76,15 @@ pub enum Progress {
     Status(String),
     Delivered(u64),
     Failed(String),
+    /// The subscription or download of this item failed. The rest of the queue stays.
+    Undelivered(Option<u64>, String),
 }
 
 impl Workshop {
     pub fn attach(context: &mut Context<'_, '_>) -> Self {
         let steam = super::kit::working_directory(context).and_then(|directory| {
-            steam::SteamWorkshop::attach_existing(
-                context.env,
-                &directory.join("natives/libsteam_api.so"),
-            )
-            .map_err(|error| error.to_string())
+            steam::SteamWorkshop::attach_existing(context.env, &directory.join(steam::LIBRARY))
+                .map_err(|error| error.to_string())
         });
         if let Err(reason) = &steam {
             crate::log::info("workshop.unavailable", reason.clone()).write();
@@ -93,6 +102,12 @@ impl Workshop {
             reading: None,
             typed: None,
             delivery: None,
+            queue: VecDeque::new(),
+            ready: Vec::new(),
+            last_started: None,
+            supported: Vec::new(),
+            supported_unread: Vec::new(),
+            supported_query: None,
             problem: None,
         }
     }
@@ -304,8 +319,115 @@ impl Workshop {
         Ok(())
     }
 
+    /// Reads the details of the supported items once, a page at a time.
+    /// Items Steam did not describe before are asked about again.
+    pub fn read_supported(&mut self, ids: &[u64]) {
+        if self.steam.is_none() || self.supported_query.is_some() {
+            return;
+        }
+        self.supported_unread = ids
+            .iter()
+            .filter(|id| self.supported_item(**id).is_none())
+            .filter_map(|id| steam::ItemId::new(*id).ok())
+            .collect();
+        if let Err(error) = self.read_supported_page() {
+            crate::log::warn("workshop.supported", error).write();
+        }
+    }
+
+    fn read_supported_page(&mut self) -> Result<()> {
+        if self.supported_unread.is_empty() {
+            return Ok(());
+        }
+        let page = self
+            .supported_unread
+            .drain(..PAGE.min(self.supported_unread.len()))
+            .collect::<Vec<_>>();
+        self.supported_query = Some(
+            self.steam()?
+                .start_details(&page, QUERY_TIMEOUT)
+                .map_err(|error| error.to_string())?,
+        );
+        Ok(())
+    }
+
+    /// What Steam said about a supported item, once it answered.
+    pub fn supported_item(&self, id: u64) -> Option<&steam::WorkshopItem> {
+        self.supported.iter().find(|item| item.id.get() == id)
+    }
+
+    pub fn reading_supported(&self) -> bool {
+        self.supported_query.is_some()
+    }
+
+    /// Queues items to subscribe to and download, one after another. Each is
+    /// subscribed first when it isn't yet, and skipped when it is ready.
+    pub fn deliver(&mut self, ids: &[u64]) -> Result<()> {
+        self.steam()?;
+        let mut added = Vec::new();
+        for id in ids {
+            if !self.queue.contains(id) && self.delivering() != Some(*id) {
+                self.queue.push_back(*id);
+                added.push(*id);
+            }
+        }
+        // A request Steam refused at once leaves nothing of itself queued.
+        self.start_next().inspect_err(|_| {
+            self.queue.retain(|id| !added.contains(id));
+        })
+    }
+
+    /// A delivery is running or waiting, which must outlive the window.
+    pub fn busy(&self) -> bool {
+        self.delivery.is_some() || !self.queue.is_empty() || !self.ready.is_empty()
+    }
+
+    /// The item being subscribed to or downloaded now.
+    pub fn delivering(&self) -> Option<u64> {
+        match &self.delivery {
+            Some(Delivery::Subscribe(subscription)) => Some(subscription.item().get()),
+            Some(Delivery::Download(download)) => Some(download.item().get()),
+            None => None,
+        }
+    }
+
+    pub fn queued(&self, id: u64) -> bool {
+        self.queue.contains(&id)
+    }
+
+    /// Leaves items no one waits for any longer out of the queue.
+    pub fn dequeue(&mut self, ids: &[u64]) {
+        self.queue.retain(|id| !ids.contains(id));
+    }
+
+    fn start_next(&mut self) -> Result<()> {
+        while self.delivery.is_none()
+            && let Some(id) = self.queue.pop_front()
+        {
+            self.last_started = Some(id);
+            let item = steam::ItemId::new(id).map_err(|error| error.to_string())?;
+            let state = self
+                .steam()?
+                .item_state(item)
+                .map_err(|error| error.to_string())?;
+            if !state.subscribed {
+                let subscription = self
+                    .steam()?
+                    .subscribe(steam::UserIntent::subscribe(item), QUERY_TIMEOUT)
+                    .map_err(|error| error.to_string())?;
+                self.delivery = Some(Delivery::Subscribe(subscription));
+            } else if !state.ready() {
+                self.start_download(id)?;
+            } else {
+                // Already here: the caller still hears that it was delivered.
+                self.ready.push(id);
+            }
+        }
+        Ok(())
+    }
+
     fn refuse_second_delivery(&self) -> Result<()> {
-        if self.delivery.is_some() {
+        if self.delivery.is_some() || !self.queue.is_empty() {
             Err("Wait for the current download to finish.".into())
         } else {
             Ok(())
@@ -313,7 +435,17 @@ impl Workshop {
     }
 
     pub fn poll(&mut self) -> Vec<Progress> {
-        let mut progress = Vec::new();
+        let mut progress = self
+            .ready
+            .drain(..)
+            .map(Progress::Delivered)
+            .collect::<Vec<_>>();
+        if let Err(error) = self.poll_supported(&mut progress) {
+            self.supported_query = None;
+            self.supported_unread.clear();
+            crate::log::warn("workshop.supported", error).write();
+            progress.push(Progress::Items);
+        }
         if let Some((text, at)) = &self.typed
             && at.elapsed() >= TYPING_PAUSE
         {
@@ -329,13 +461,39 @@ impl Workshop {
             self.fail(error, &mut progress);
             progress.push(Progress::Items);
         }
+        let failed = self.delivering();
         if let Err(error) = self.poll_delivery(&mut progress) {
             self.delivery = None;
             crate::log::error("workshop.delivery", error.clone()).write();
-            progress.push(Progress::Failed(error));
+            progress.push(Progress::Undelivered(failed, error));
+            progress.push(Progress::Items);
+        }
+        while let Err(error) = self.start_next() {
+            // The item that could not start has left the queue; the next may.
+            self.delivery = None;
+            crate::log::error("workshop.delivery", error.clone()).write();
+            progress.push(Progress::Undelivered(self.last_started, error));
             progress.push(Progress::Items);
         }
         progress
+    }
+
+    fn poll_supported(&mut self, progress: &mut Vec<Progress>) -> Result<()> {
+        let Some(query) = &mut self.supported_query else {
+            return Ok(());
+        };
+        let steam::Poll::Ready(results) = query.poll().map_err(|error| error.to_string())? else {
+            return Ok(());
+        };
+        self.supported_query = None;
+        for item in &results.unavailable {
+            crate::log::warn("workshop.supported", item.reason.clone())
+                .with(json!({ "item": item.id.map(steam::ItemId::get) }))
+                .write();
+        }
+        self.supported.extend(results.items);
+        progress.push(Progress::Items);
+        self.read_supported_page()
     }
 
     fn fail(&mut self, error: String, progress: &mut Vec<Progress>) {

@@ -409,6 +409,8 @@ pub enum Act {
     Rescan,
     ShowMod(ModId),
     ShowContained(u64),
+    /// Subscribes to a supported mod and what it needs, downloads them, then turns it on.
+    Enable(ModId),
     Subscribe(u64),
     Update(u64),
     OpenPage(u64),
@@ -433,6 +435,7 @@ impl Act {
                 | Self::DontStartWithGame(_)
                 | Self::Reload(_)
                 | Self::LoadWaiting
+                | Self::Enable(_)
                 | Self::Subscribe(_)
                 | Self::Update(_)
                 | Self::RetryExtensions
@@ -452,6 +455,7 @@ impl Act {
             Self::Rescan => "rescan",
             Self::ShowMod(_) => "show-mod",
             Self::ShowContained(_) => "show-contained",
+            Self::Enable(_) => "enable",
             Self::Subscribe(_) => "subscribe",
             Self::Update(_) => "update",
             Self::OpenPage(_) => "open-page",
@@ -893,6 +897,171 @@ pub fn item_menu(view: &ItemView, world: World) -> Vec<Node> {
         ],
     ));
     nodes
+}
+
+/// Where enabling a supported mod has got to.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Delivery {
+    Waiting,
+    Subscribing,
+    Downloading,
+    /// Its own item arrived; supported mods it needs are on their way.
+    Requirements,
+}
+
+/// A bundled profile whose mod is not installed, offered from its Workshop item.
+#[derive(Clone, Debug)]
+pub struct SupportedView {
+    pub id: ModId,
+    pub item: u64,
+    /// Steam's title once it answered, otherwise the mod ID.
+    pub title: String,
+    pub description: String,
+    pub bytes: Option<u64>,
+    /// Other Workshop items its page says it needs.
+    pub needs: usize,
+    /// Steam has not said yet what it needs.
+    pub asking: bool,
+    pub state: Option<ItemState>,
+    pub delivery: Option<Delivery>,
+}
+
+impl SupportedView {
+    pub fn status(&self) -> String {
+        match self.delivery {
+            Some(Delivery::Waiting) => "Waiting to download",
+            Some(Delivery::Subscribing) => "Subscribing",
+            Some(Delivery::Downloading) => "Downloading",
+            Some(Delivery::Requirements) => "Getting what it needs",
+            None => match self.state {
+                Some(state) if state.downloading || state.download_pending => "Downloading",
+                Some(state) if state.installed => "Downloaded",
+                Some(state) if state.subscribed => "Subscribed, not downloaded",
+                _ => "Not installed",
+            },
+        }
+        .into()
+    }
+
+    pub fn tone(&self) -> Tone {
+        match (self.delivery, self.state) {
+            (Some(_), _) => Tone::Waiting,
+            (None, Some(state)) if state.downloading || state.download_pending => Tone::Waiting,
+            _ => Tone::Muted,
+        }
+    }
+
+    pub fn matches(&self, filter: &str) -> bool {
+        self.title.to_lowercase().contains(filter)
+            || self.id.as_str().to_lowercase().contains(filter)
+            || self.description.to_lowercase().contains(filter)
+    }
+}
+
+pub fn supported_menu(view: &SupportedView, world: World) -> Vec<Node> {
+    let mut nodes = Vec::new();
+    if world.steam {
+        let needs = match view.needs {
+            0 => String::new(),
+            1 => " and the 1 item it needs".into(),
+            count => format!(" and the {count} items it needs"),
+        };
+        nodes.push(
+            Node::act("Enable", Act::Enable(view.id.clone()))
+                .hint(format!(
+                    "Subscribes to it{needs} with your Steam account, downloads, then turns it on, or adds it to the game's mod list when it has to start with the game."
+                ))
+                .blocked(
+                    view.delivery
+                        .map(|_| "It is on its way.".to_owned())
+                        .or_else(|| {
+                            view.asking
+                                .then(|| "Asking Steam what it needs first.".to_owned())
+                        })
+                        .or_else(|| world.change_blocked()),
+                )
+                .main(),
+        );
+        nodes.push(Node::act("Open its page", Act::OpenPage(view.item)));
+    } else {
+        nodes.push(
+            Node::act("Open its page", Act::OpenPage(view.item))
+                .hint("Subscribe there, then choose Tools > Look for new mods.")
+                .main(),
+        );
+    }
+    nodes.extend(Node::group(
+        "Copy",
+        vec![
+            Node::act(
+                "Workshop link",
+                Act::Copy(workshop_url(view.item), "Workshop link copied."),
+            ),
+            Node::act(
+                "Workshop ID",
+                Act::Copy(view.item.to_string(), "Workshop ID copied."),
+            ),
+        ],
+    ));
+    nodes
+}
+
+/// Puts Enable first for an installed mod missing a supported requirement,
+/// which turning it on alone would fail on.
+pub fn with_enable(menu: Vec<Node>, id: &ModId, missing: usize, world: World) -> Vec<Node> {
+    let mut nodes = vec![
+        Node::act("Enable", Act::Enable(id.clone()))
+            .hint(format!(
+                "Subscribes to {} it needs with your Steam account, downloads, then turns it on.",
+                plural(missing, "supported mod", "supported mods")
+            ))
+            .blocked(world.change_blocked())
+            .main(),
+    ];
+    nodes.extend(menu.into_iter().map(|mut node| {
+        node.main = false;
+        node
+    }));
+    nodes
+}
+
+pub fn supported_document(view: &SupportedView, world: World) -> Vec<Block> {
+    let mut blocks = vec![
+        Block::Title(view.title.clone()),
+        Block::Status(view.tone(), view.status()),
+        Block::Text(
+            Tone::Normal,
+            if world.steam {
+                "LuaBuddy supports this mod. Enable subscribes to it, downloads it and turns it on. Steam keeps it updated."
+            } else {
+                "LuaBuddy supports this mod. Subscribe to it on its Workshop page, then choose Tools > Look for new mods and turn it on here."
+            }
+            .into(),
+        ),
+    ];
+    blocks.push(Block::Heading("Details".into()));
+    blocks.push(Block::Fact(
+        "Mod ID".into(),
+        Tone::Normal,
+        view.id.to_string(),
+    ));
+    if view.needs > 0 {
+        blocks.push(Block::Fact(
+            "Needs".into(),
+            Tone::Normal,
+            plural(view.needs, "other Workshop item", "other Workshop items"),
+        ));
+    }
+    if let Some(bytes) = view.bytes {
+        blocks.push(Block::Fact("Size".into(), Tone::Normal, size(bytes)));
+    }
+    blocks.push(Block::Fact(
+        "Workshop ID".into(),
+        Tone::Normal,
+        view.item.to_string(),
+    ));
+    push_description(&mut blocks, &view.description);
+    blocks
 }
 
 /// Facts about the whole session that decide the window's own menu.
@@ -1448,6 +1617,74 @@ mod tests {
             !acts(&item_menu(&item, offline))
                 .iter()
                 .any(|act| matches!(act, Act::Subscribe(_) | Act::Update(_)))
+        );
+    }
+
+    fn supported(delivery: Option<Delivery>, asking: bool) -> SupportedView {
+        SupportedView {
+            id: id("AllInfo"),
+            item: 3781129962,
+            title: "AllTheInfo".into(),
+            description: String::new(),
+            bytes: None,
+            needs: 1,
+            asking,
+            state: Some(ItemState::default()),
+            delivery,
+        }
+    }
+
+    #[test]
+    fn a_supported_mod_is_enabled_from_steam_or_found_on_its_page_without_it() {
+        let view = supported(None, false);
+        let menu = supported_menu(&view, world(Place::MainMenu));
+        let main = primary(&menu).unwrap();
+        assert_eq!(main.label, "Enable");
+        assert_eq!(main.act, Some(Act::Enable(id("AllInfo"))));
+        assert_eq!(main.blocked, None);
+        assert!(main.hint.unwrap().contains("the 1 item it needs"));
+        assert_eq!(view.status(), "Not installed");
+        let mut offline = world(Place::MainMenu);
+        offline.steam = false;
+        let main = primary(&supported_menu(&view, offline)).unwrap();
+        assert_eq!(main.act, Some(Act::OpenPage(3781129962)));
+        assert!(!acts(&supported_menu(&view, offline)).contains(&Act::Enable(id("AllInfo"))));
+    }
+
+    #[test]
+    fn enable_waits_for_steam_and_for_a_delivery_already_on_its_way() {
+        let asking = primary(&supported_menu(
+            &supported(None, true),
+            world(Place::Server),
+        ))
+        .unwrap();
+        assert!(asking.blocked.is_some());
+        for (delivery, status) in [
+            (Delivery::Waiting, "Waiting to download"),
+            (Delivery::Subscribing, "Subscribing"),
+            (Delivery::Downloading, "Downloading"),
+            (Delivery::Requirements, "Getting what it needs"),
+        ] {
+            let view = supported(Some(delivery), false);
+            assert_eq!(view.status(), status);
+            assert_eq!(view.tone(), Tone::Waiting);
+            assert!(
+                primary(&supported_menu(&view, world(Place::Server)))
+                    .unwrap()
+                    .blocked
+                    .is_some()
+            );
+        }
+    }
+
+    #[test]
+    fn enable_leads_for_an_installed_mod_missing_a_supported_requirement() {
+        let menu = mod_menu(&installed("NeatUI_Inventory"), world(Place::MainMenu));
+        let menu = with_enable(menu, &id("NeatUI_Inventory"), 1, world(Place::MainMenu));
+        assert_eq!(menu.iter().filter(|node| node.main).count(), 1);
+        assert_eq!(
+            primary(&menu).unwrap().act,
+            Some(Act::Enable(id("NeatUI_Inventory")))
         );
     }
 

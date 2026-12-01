@@ -764,8 +764,9 @@ impl Query {
             cached: 0,
             cursor: [0; 256],
         };
-        // SAFETY: Linux callback3401 has packed4 size280, corroborated by the
-        // installed host's CCallResult callback-size implementation.
+        // SAFETY: Callback 3401 has size 280 on both platforms: packed4 on Linux,
+        // corroborated by the installed host's CCallResult callback-size
+        // implementation, and naturally aligned on Windows.
         let completed = unsafe {
             self.api
                 .call_result(self.call, QUERY_CALLBACK, &mut response)
@@ -896,8 +897,9 @@ impl Subscription {
             } else {
                 UNSUBSCRIBE_CALLBACK
             };
-            // SAFETY: RemoteStorage subscription result is packed4 size12 on Linux;
-            // exact callback ID is selected for this request's action.
+            // SAFETY: RemoteStorage subscription result is packed4 size12 on Linux
+            // and naturally aligned size16 on Windows; exact callback ID is
+            // selected for this request's action.
             unsafe { self.api.call_result(self.call, callback, &mut response) }?;
             if response.result != RESULT_OK || response.item != self.item.get() {
                 let result = response.result;
@@ -1038,13 +1040,40 @@ fn open_existing(path: &Path) -> Result<Library> {
     Ok(library.into())
 }
 
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+#[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
+fn open_existing(path: &Path) -> Result<Library> {
+    // Windows finds a loaded module by its name wherever the game loaded it
+    // from. This takes a reference to that module without loading a library
+    // or running its initialization.
+    let name = path.file_name().ok_or_else(|| {
+        SteamError("Steam library path must name the game's loaded library".into())
+    })?;
+    libloading::os::windows::Library::open_already_loaded(name)
+        .map(Into::into)
+        .map_err(|e| {
+            SteamError(format!(
+                "The game's Steam library is not already loaded: {e}"
+            ))
+        })
+}
+
+#[cfg(not(any(
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(windows, target_arch = "x86_64", target_env = "msvc")
+)))]
 fn open_existing(_path: &Path) -> Result<Library> {
     Err(SteamError(
-        "Native Workshop ABI has been verified only on Linux x86_64; this platform is not enabled"
+        "Native Workshop ABI has been verified only on Linux and Windows x86_64; this platform is not enabled"
             .into(),
     ))
 }
+
+/// Where the game keeps the Steam library it loads, relative to its folder.
+pub const LIBRARY: &str = if cfg!(windows) {
+    "steam_api64.dll"
+} else {
+    "natives/libsteam_api.so"
+};
 
 type Interface = unsafe extern "C" fn() -> *mut c_void;
 type AppId = unsafe extern "C" fn(*mut c_void) -> u32;
@@ -1201,7 +1230,7 @@ impl Api {
     }
 
     /// # Safety
-    /// `T` must be the exact packed callback struct for `callback` in this ABI.
+    /// `T` must be the exact callback struct for `callback` in this platform's ABI.
     /// Every field must accept all possible byte patterns and `value` must be live.
     unsafe fn call_result<T>(&self, call: u64, callback: i32, value: &mut T) -> Result<()> {
         let mut failed = false;
@@ -1261,7 +1290,8 @@ impl Api {
 
     fn query_item(&self, query: u64, index: u32) -> Result<QueryItem> {
         let mut details = SteamDetails::empty();
-        // SAFETY: Exact packed4 UGC021 struct with initialized byte-valid fields.
+        // SAFETY: Exact UGC021 struct for this platform's packing, with
+        // initialized byte-valid fields.
         let accepted = unsafe { (self.query_result)(self.ugc, query, index, &mut details) };
         if let Some(unavailable) = unavailable_details(accepted, &details, index)? {
             return Ok(QueryItem::Unavailable(unavailable));
@@ -1422,7 +1452,10 @@ fn terminated_utf8(bytes: &[u8], field: &str) -> Result<String> {
         .map_err(|_| SteamError(format!("{field} is not valid UTF-8")))
 }
 
-#[repr(C, packed(4))]
+// Steamworks packs callback structs to 4 bytes on Linux and 8 on Windows,
+// which on x86_64 is the natural C layout.
+#[cfg_attr(not(windows), repr(C, packed(4)))]
+#[cfg_attr(windows, repr(C))]
 struct QueryCompleted {
     handle: u64,
     result: i32,
@@ -1432,13 +1465,19 @@ struct QueryCompleted {
     cursor: [u8; 256],
 }
 
-#[repr(C, packed(4))]
+// Steamworks packs callback structs to 4 bytes on Linux and 8 on Windows,
+// which on x86_64 is the natural C layout.
+#[cfg_attr(not(windows), repr(C, packed(4)))]
+#[cfg_attr(windows, repr(C))]
 struct SubscriptionResult {
     result: i32,
     item: u64,
 }
 
-#[repr(C, packed(4))]
+// Steamworks packs callback structs to 4 bytes on Linux and 8 on Windows,
+// which on x86_64 is the natural C layout.
+#[cfg_attr(not(windows), repr(C, packed(4)))]
+#[cfg_attr(windows, repr(C))]
 struct SteamDetails {
     id: u64,
     result: i32,
@@ -1508,6 +1547,7 @@ mod tests {
     use super::*;
     use std::mem::{align_of, offset_of, size_of};
 
+    #[cfg(not(windows))]
     #[test]
     fn current_linux_abi_matches_host_callback_sizes_and_field_offsets() {
         assert_eq!(size_of::<QueryCompleted>(), 280);
@@ -1521,6 +1561,27 @@ mod tests {
         assert_eq!(offset_of!(SteamDetails, file_size), 9484);
         assert_eq!(offset_of!(SteamDetails, children), 9760);
         assert_eq!(offset_of!(SteamDetails, total_file_size), 9764);
+    }
+
+    /// Offsets worked out by hand from the Steamworks headers under Windows'
+    /// 8-byte callback packing.
+    #[cfg(windows)]
+    #[test]
+    fn windows_abi_uses_eight_byte_callback_packing() {
+        assert_eq!(size_of::<QueryCompleted>(), 280);
+        assert_eq!(align_of::<QueryCompleted>(), 8);
+        assert_eq!(size_of::<SubscriptionResult>(), 16);
+        assert_eq!(offset_of!(SubscriptionResult, item), 8);
+        assert_eq!(size_of::<SteamDetails>(), 9784);
+        assert_eq!(offset_of!(SteamDetails, title), 24);
+        assert_eq!(offset_of!(SteamDetails, description), 153);
+        assert_eq!(offset_of!(SteamDetails, owner), 8160);
+        assert_eq!(offset_of!(SteamDetails, created), 8168);
+        assert_eq!(offset_of!(SteamDetails, tags), 8187);
+        assert_eq!(offset_of!(SteamDetails, file), 9216);
+        assert_eq!(offset_of!(SteamDetails, file_size), 9492);
+        assert_eq!(offset_of!(SteamDetails, children), 9768);
+        assert_eq!(offset_of!(SteamDetails, total_file_size), 9776);
     }
 
     #[test]

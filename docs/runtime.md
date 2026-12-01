@@ -26,6 +26,8 @@ A profile is a UTF-8 Java-properties file with one native mod ID. Empty installa
 | `enabled` | `true` by default. `false` prevents activation in a new session. It does not unload an existing generation. |
 | `path` | Optional mod root relative to this profile's directory, or an absolute root. Native discovery remains the default. |
 | `workshop` | Optional positive Workshop item ID. When set, LuaBuddy reads that item and searches nowhere else. Without it, a mod the game does not list because its `mod.info` sits at the top of its folder, rather than in `common/` or a version folder, is found from its ID: LuaBuddy looks in every place the game keeps mods, in the game's order, and, when Steam is available, in the Workshop items themselves. Only a top-level `mod.info` that asks for Build 42 or later (`versionMin`) counts. |
+| `item` | Optional positive Workshop item ID that publishes this mod. The in-game **Supported** tab, which lists the bundled templates, subscribes to it when the player chooses **Enable**. Unlike `workshop`, it never limits where the mod is found. |
+| `name` | Optional name the **Supported** tab shows before the mod is installed; afterwards the game's own name is used. |
 | `requires` | Additional required IDs. Native `require=` metadata still applies. |
 | `before`, `after` | Optional coexistence order, combined with native metadata. These do not create requirements. |
 | `exclude` | Semicolon-separated globs relative to `media/lua`. |
