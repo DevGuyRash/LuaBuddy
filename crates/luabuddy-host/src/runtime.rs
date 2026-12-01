@@ -50,6 +50,8 @@ struct Session {
     after_tick: Vec<(Owner, Deferred)>,
     /// Selection files already reported as unreadable, with the reason.
     unreadable: BTreeSet<(PathBuf, String)>,
+    /// This environment is the menu reload LuaBuddy asked for.
+    menu_reloaded: bool,
 }
 
 #[derive(Clone)]
@@ -323,10 +325,27 @@ pub fn event(env: &mut JNIEnv<'_>, name: &str, enter: bool) -> Result<()> {
             let value = context.boolean(ready)?;
             context.set(&state, "ready", &value)?;
             if !enter && ready {
+                if let Err(error) = crate::menu::note_connected(&mut context) {
+                    log::warn(
+                        "menu.restore",
+                        format!("Could not tell whether this is a server: {error}"),
+                    )
+                    .write();
+                }
                 log::info("session.ready", "The world has started")
                     .with(observe::world(&mut context))
                     .write();
                 run_deferred(&mut context, id, false)?;
+            }
+        }
+        if !enter && name == "OnMainMenuEnter" {
+            let reloaded = with(id, |s| Ok(std::mem::take(&mut s.menu_reloaded)))?;
+            if let Err(error) = crate::menu::entered(&mut context, reloaded) {
+                log::warn(
+                    "menu.restore",
+                    format!("Could not check the mods running on the menu: {error}"),
+                )
+                .write();
             }
         }
         if !enter
@@ -385,6 +404,8 @@ fn run_deferred(context: &mut Context<'_, '_>, session_id: u64, tick: bool) -> R
 }
 
 fn start(context: &mut Context<'_, '_>, load: bool, start_entered: bool) -> Result<()> {
+    // Whatever happens below, this environment is the one a menu reload made.
+    let menu_reloaded = crate::menu::take_asked();
     if !context.global("LuaBuddy")?.is_nil() {
         return Err(
             "The LuaBuddy namespace is already owned by another runtime in this environment".into(),
@@ -439,6 +460,7 @@ fn start(context: &mut Context<'_, '_>, load: bool, start_entered: bool) -> Resu
         after_start: Vec::new(),
         after_tick: Vec::new(),
         unreadable: BTreeSet::new(),
+        menu_reloaded,
     };
     *SESSION
         .get_or_init(|| Mutex::new(None))
