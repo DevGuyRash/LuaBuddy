@@ -5,18 +5,24 @@ use jni::sys::{JNIEnv as RawJni, jclass, jobject};
 use jni::{JNIEnv, NativeMethod};
 use std::ffi::{CStr, c_char, c_void};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 
-static TRANSFORMED: AtomicBool = AtomicBool::new(false);
-static EVENT_TRANSFORMED: AtomicBool = AtomicBool::new(false);
-static REGISTERED: AtomicBool = AtomicBool::new(false);
+const CALLABLE: u8 = 1;
+const EVENT: u8 = 2;
+const BOTH: u8 = CALLABLE | EVENT;
+static TRANSFORMED: AtomicU8 = AtomicU8::new(0);
+static REGISTERED: AtomicU8 = AtomicU8::new(0);
 static LOADER: OnceLock<GlobalRef> = OnceLock::new();
 
 pub(crate) fn ready() -> bool {
-    REGISTERED.load(Ordering::SeqCst)
+    REGISTERED.load(Ordering::Acquire) & CALLABLE != 0
 }
 
-pub(crate) fn expect_system_loader(env: &mut JNIEnv<'_>) -> Result<(), String> {
+pub(crate) fn event_ready() -> bool {
+    REGISTERED.load(Ordering::Acquire) & EVENT != 0
+}
+
+pub(crate) fn expect_system_loader(env: &mut JNIEnv<'_>, jvmti: &Jvmti) -> Result<(), String> {
     let system = env
         .call_static_method(
             "java/lang/ClassLoader",
@@ -30,6 +36,9 @@ pub(crate) fn expect_system_loader(env: &mut JNIEnv<'_>) -> Result<(), String> {
         return Err("system game classloader is unavailable".to_owned());
     }
     let loader = env.new_global_ref(system).map_err(|e| e.to_string())?;
+    // Start delivery before publishing the loader so concurrent definitions
+    // cannot see an approved loader while the hook is still disabled.
+    jvmti.class_load_events(true)?;
     LOADER
         .set(loader)
         .map_err(|_| "system classloader already prepared".to_owned())
@@ -52,9 +61,9 @@ pub(crate) unsafe extern "system" fn class_load(
             return Ok(());
         }
         // SAFETY: JVMTI supplies a NUL-terminated internal class name.
-        let event = match unsafe { CStr::from_ptr(name) }.to_bytes() {
-            b"zombie/Lua/LuaEventManager" => false,
-            b"zombie/Lua/Event" => true,
+        let target = match unsafe { CStr::from_ptr(name) }.to_bytes() {
+            b"zombie/Lua/LuaEventManager" => CALLABLE,
+            b"zombie/Lua/Event" => EVENT,
             _ => return Ok(()),
         };
         let expected_loader = LOADER
@@ -81,23 +90,20 @@ pub(crate) unsafe extern "system" fn class_load(
         {
             return Err("invalid classfile hook inputs".to_owned());
         }
-        let transformed_flag = if event {
-            &EVENT_TRANSFORMED
-        } else {
-            &TRANSFORMED
-        };
-        if transformed_flag.load(Ordering::SeqCst) {
+        if TRANSFORMED.load(Ordering::Acquire) & target != 0 {
             return Err("duplicate native bridge classloader rejected".to_owned());
         }
         // SAFETY: JVMTI guarantees length initialized classfile bytes during callback.
         let original = unsafe { std::slice::from_raw_parts(bytes, length as usize) };
-        let transformed = if event {
+        let transformed = if target == EVENT {
             crate::classfile::native_event(original)?
         } else {
             crate::classfile::native_callable(original)?
         };
         // SAFETY: The environment belongs to the current ClassFileLoadHook callback.
         let jvmti = unsafe { Jvmti::from_raw(raw) };
+        // This definition cannot prepare until its load hook returns.
+        jvmti.class_prepare_events(true)?;
         let allocation = jvmti.allocate(transformed.len())?;
         // SAFETY: Allocate returned disjoint writable storage of transformed.len().
         // JVMTI takes ownership of that allocation through these output fields.
@@ -106,7 +112,11 @@ pub(crate) unsafe extern "system" fn class_load(
             *new_length = transformed.len() as i32;
             *new_bytes = allocation;
         }
-        transformed_flag.store(true, Ordering::SeqCst);
+        if TRANSFORMED.fetch_or(target, Ordering::AcqRel) | target == BOTH
+            && let Err(error) = jvmti.class_load_events(false)
+        {
+            eprintln!("[LuaBuddy native bridge] could not stop class load notifications: {error}");
+        }
         Ok(())
     });
     match result {
@@ -122,9 +132,8 @@ pub(crate) unsafe extern "system" fn class_prepare(
     _thread: jobject,
     class: jclass,
 ) {
-    let callable_pending = TRANSFORMED.load(Ordering::SeqCst) && !REGISTERED.load(Ordering::SeqCst);
-    let event_pending = EVENT_TRANSFORMED.load(Ordering::SeqCst) && !crate::events::registered();
-    if !callable_pending && !event_pending {
+    let pending = TRANSFORMED.load(Ordering::Acquire) & !REGISTERED.load(Ordering::Acquire);
+    if pending == 0 {
         return;
     }
     let result = std::panic::catch_unwind(|| -> Result<(), String> {
@@ -132,9 +141,9 @@ pub(crate) unsafe extern "system" fn class_prepare(
         let mut env = unsafe { JNIEnv::from_raw(jni) }.map_err(|e| e.to_string())?;
         // SAFETY: raw is the callback's JVMTI environment.
         let jvmti = unsafe { Jvmti::from_raw(raw) };
-        let event = match jvmti.class_signature(class)?.as_str() {
-            "Lzombie/Lua/LuaEventManager;" if callable_pending => false,
-            "Lzombie/Lua/Event;" if event_pending => true,
+        let target = match jvmti.class_signature(class)?.as_str() {
+            "Lzombie/Lua/LuaEventManager;" if pending & CALLABLE != 0 => CALLABLE,
+            "Lzombie/Lua/Event;" if pending & EVENT != 0 => EVENT,
             _ => return Ok(()),
         };
         // SAFETY: ClassPrepare supplies a live local jclass reference.
@@ -152,20 +161,27 @@ pub(crate) unsafe extern "system" fn class_prepare(
         {
             return Ok(());
         }
-        if event {
-            return crate::events::register(&mut env, &class);
+        if target == EVENT {
+            crate::events::register(&mut env, &class)?;
+        } else {
+            env.register_native_methods(
+                class,
+                &[NativeMethod {
+                    name: crate::callables::METHOD_NAME.into(),
+                    sig: crate::callables::DESCRIPTOR.into(),
+                    fn_ptr: native_call as *mut c_void,
+                }],
+            )
+            .map_err(|e| e.to_string())?;
+            crate::callables::native_ready();
         }
-        env.register_native_methods(
-            class,
-            &[NativeMethod {
-                name: crate::callables::METHOD_NAME.into(),
-                sig: crate::callables::DESCRIPTOR.into(),
-                fn_ptr: native_call as *mut c_void,
-            }],
-        )
-        .map_err(|e| e.to_string())?;
-        crate::callables::native_ready();
-        REGISTERED.store(true, Ordering::SeqCst);
+        if REGISTERED.fetch_or(target, Ordering::AcqRel) | target == BOTH
+            && let Err(error) = jvmti.class_prepare_events(false)
+        {
+            eprintln!(
+                "[LuaBuddy native bridge] could not stop class prepare notifications: {error}"
+            );
+        }
         Ok(())
     });
     match result {

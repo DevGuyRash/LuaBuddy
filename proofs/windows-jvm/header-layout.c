@@ -38,18 +38,28 @@ SLOT(SetEventCallbacks, 122);
 SLOT(AddCapabilities, 142);
 
 int main(void) {
-    const uint32_t expected[4] = {
-        (1u << 3) | (1u << 14) | (1u << 19) | (1u << 26), 1u << 1, 0, 0
-    };
+    const uint32_t required[4] = {1u << 3, 0, 0, 0};
+    const uint32_t breakpoint[4] = {(1u << 14) | (1u << 19), 1u << 1, 0, 0};
+    const uint32_t all_classes[4] = {1u << 26, 0, 0, 0};
     jvmtiCapabilities named;
     memset(&named, 0, sizeof named);
     named.can_get_bytecodes = 1;
+    if (memcmp(&named, required, sizeof named) != 0) {
+        fputs("JVMTI bytecode capability mask mismatch\n", stderr);
+        return 1;
+    }
+    memset(&named, 0, sizeof named);
     named.can_access_local_variables = 1;
     named.can_generate_breakpoint_events = 1;
-    named.can_generate_all_class_hook_events = 1;
     named.can_force_early_return = 1;
-    if (memcmp(&named, expected, sizeof named) != 0) {
-        fputs("JVMTI capabilities do not match the Rust x64 boundary\n", stderr);
+    if (memcmp(&named, breakpoint, sizeof named) != 0) {
+        fputs("JVMTI breakpoint capability mask mismatch\n", stderr);
+        return 1;
+    }
+    memset(&named, 0, sizeof named);
+    named.can_generate_all_class_hook_events = 1;
+    if (memcmp(&named, all_classes, sizeof named) != 0) {
+        fputs("JVMTI all-class hook capability mask mismatch\n", stderr);
         return 1;
     }
     puts("PASS JDK JNI/JVMTI x64 header layout and capability bitfields");

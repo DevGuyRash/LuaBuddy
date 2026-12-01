@@ -4,7 +4,7 @@ use crate::{
 };
 use luabuddy_core::{ModId, Profile, profile::read_each_profile, selection};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 /// A selection file that can't be used, and why.
@@ -42,22 +42,21 @@ pub fn initialize(context: &mut Context<'_, '_>) -> Result<()> {
     result
 }
 
-fn claimed(context: &mut Context<'_, '_>) -> Result<Vec<Profile>> {
-    let directory = directory(context)?;
+fn claimed(directory: &Path) -> Result<Vec<Profile>> {
     Ok(CLAIMS
         .get_or_init(|| Mutex::new(BTreeMap::new()))
         .lock()
         .map_err(|_| "One-launch selection lock is poisoned")?
-        .get(&directory)
+        .get(directory)
         .cloned()
         .unwrap_or_default())
 }
 
 /// Every readable selection, and the files that could not be read.
 pub fn readable(context: &mut Context<'_, '_>) -> Result<(Vec<Profile>, Vec<Unreadable>)> {
-    let once = claimed(context)?;
-    let (persistent, errors) =
-        read_each_profile(&directory(context)?).map_err(|e| e.to_string())?;
+    let directory = directory(context)?;
+    let once = claimed(&directory)?;
+    let (persistent, errors) = read_each_profile(&directory).map_err(|e| e.to_string())?;
     let errors = errors
         .into_iter()
         .map(|error| (error.path.clone().unwrap_or_default(), error.message))
@@ -72,7 +71,7 @@ pub fn configured(context: &mut Context<'_, '_>) -> Result<Vec<Profile>> {
 
 /// The mods selected for this game process only.
 pub fn temporary_ids(context: &mut Context<'_, '_>) -> Result<std::collections::BTreeSet<ModId>> {
-    Ok(claimed(context)?
+    Ok(claimed(&directory(context)?)?
         .into_iter()
         .map(|profile| profile.id)
         .collect())

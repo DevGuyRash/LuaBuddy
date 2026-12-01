@@ -150,7 +150,7 @@ fn native_method(bytes: &[u8], bridge: Bridge) -> Result<Vec<u8>, String> {
                     return Err("duplicate method Code attribute".into());
                 }
                 code = Some(body);
-            } else {
+            } else if target {
                 retained.push(&bytes[start..reader.position]);
             }
         }

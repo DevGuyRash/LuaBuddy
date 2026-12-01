@@ -1231,8 +1231,12 @@ fn read_files(profiles: &[&ResolvedProfile], inputs: &Inputs) -> Vec<Files> {
             let eligibility =
                 activation::assess(&profile.profile, &profile.roots, &inputs.templates);
             let assessed = started.elapsed();
-            let sources = scan_sources(&profile.profile, &profile.roots, &inputs.active)
-                .map_err(|error| error.to_string());
+            let sources = if matches!(eligibility, Ok(Eligibility::Live { .. })) {
+                scan_sources(&profile.profile, &profile.roots, &inputs.active)
+                    .map_err(|error| error.to_string())
+            } else {
+                Ok(Vec::new())
+            };
             done.push((
                 profile.profile.id.clone(),
                 Files {

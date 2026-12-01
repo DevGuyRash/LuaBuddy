@@ -32,7 +32,7 @@ unsafe extern "system" fn vm_init(raw: CallbackEnv, jni: *mut RawJni, _thread: j
         // SAFETY: raw belongs to the active VMInit callback.
         let jvmti = unsafe { Jvmti::from_raw(raw) };
         crate::log::start(&env);
-        crate::bridge::expect_system_loader(&mut env)?;
+        crate::bridge::expect_system_loader(&mut env, &jvmti)?;
         crate::events::prepare(
             &mut env,
             crate::runtime::event,
