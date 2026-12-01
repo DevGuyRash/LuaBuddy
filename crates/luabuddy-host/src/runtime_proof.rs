@@ -1251,6 +1251,18 @@ fn set_client(env: &mut JNIEnv<'_>, client: bool) -> Result<()> {
     .map_err(|e| e.to_string())
 }
 
+fn set_rewriting(env: &mut JNIEnv<'_>, on: bool) -> Result<()> {
+    let field = env
+        .get_static_field_id("se/krka/kahlua/luaj/compiler/LuaCompiler", "rewriteEvents", "Z")
+        .map_err(|e| e.to_string())?;
+    env.set_static_field(
+        "se/krka/kahlua/luaj/compiler/LuaCompiler",
+        field,
+        JValue::Bool(u8::from(on)),
+    )
+    .map_err(|e| e.to_string())
+}
+
 /// The journal entries with this event, in order.
 fn journal(fixture: &Fixture, event: &str) -> Result<Vec<serde_json::Value>> {
     let text = std::fs::read_to_string(fixture.root.join("cache/LuaBuddy/journal.jsonl"))
@@ -1341,6 +1353,23 @@ fn compiled_ahead(env: &mut JNIEnv<'_>, fixture: &Fixture) -> Result<()> {
     if reused(fixture, "Ahead")? != 2 || reused(fixture, "Mended")? != 2 {
         return Err("A reconnect did not reuse the earlier compilations".into());
     }
+    // While the game's event rewriting is on, as it stays after one of the game's
+    // own reloads fails to compile, nothing compiled ahead is bound.
+    set_rewriting(env, true)?;
+    let rewriting = (|| {
+        let mut context = fresh(env)?;
+        trigger(&mut context, "OnGameStart")?;
+        lua(
+            &mut context,
+            "assert(LuaBuddy.mods.Ahead == 'loaded' and aheadValue == 2 and mendedTip == 'patched' and mendedBroken == 'published')",
+        )?;
+        Ok::<_, String>((reused(fixture, "Ahead")?, reused(fixture, "Mended")?))
+    })();
+    set_rewriting(env, false)?;
+    if rewriting? != (0, 0) {
+        return Err("Sources compiled ahead were bound while the game's event rewriting was on".into());
+    }
+    println!("PASS while the game's event rewriting is on, sources compile on the game's thread");
     // Returning to the menu releases them.
     set_client(env, false)?;
     let mut context = fresh(env)?;
