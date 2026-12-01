@@ -73,7 +73,7 @@ fn run(env: &mut JNIEnv<'_>, jvmti: &Jvmti) -> Result<(), String> {
 
 fn run_jni(env: &mut JNIEnv<'_>, jvmti: &Jvmti) -> Result<(), Box<dyn std::error::Error>> {
     if NATIVE.load(Ordering::SeqCst) {
-        crate::bridge::expect_system_loader(env)?;
+        crate::bridge::expect_system_loader(env, jvmti)?;
     }
     env.find_class("zombie/Lua/LuaEventManager")?;
     if NATIVE.load(Ordering::SeqCst) {

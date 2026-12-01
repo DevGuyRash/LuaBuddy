@@ -18,10 +18,22 @@ static RUNNING: AtomicBool = AtomicBool::new(false);
 
 /// Failing to read ahead changes nothing but the time loading takes.
 pub fn start(context: &mut Context<'_, '_>) {
-    let found = selections::configured(context).and_then(|profiles| {
+    if RUNNING.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut profiles = match selections::configured(context) {
+        Ok(profiles) => profiles,
+        Err(error) => return log::debug("prefetch.skipped", error).write(),
+    };
+    profiles.retain(|profile| profile.enabled);
+    if profiles.is_empty() {
+        return;
+    }
+    let found = (|| {
         let active = game::active(context)?;
-        game::locate(context, &profiles, &active)
-    });
+        profiles.retain(|profile| !active.contains(&profile.id));
+        game::locate(context, &profiles, &Default::default())
+    })();
     let mut roots = match found {
         Ok(found) => found
             .metadata
@@ -70,14 +82,19 @@ fn read_tree(directory: &Path, depth: u32, files: &mut u64, bytes: &mut u64) {
     let Ok(entries) = fs::read_dir(directory) else {
         return;
     };
-    let mut paths = entries
-        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-        .collect::<Vec<_>>();
-    paths.sort();
-    for path in paths {
+    for entry in entries.flatten() {
+        let path = entry.path();
         if path.is_dir() {
-            read_tree(&path, depth + 1, files, bytes);
-        } else if let Ok(content) = fs::read(&path) {
+            let name = entry.file_name();
+            if depth > 0
+                || name.eq_ignore_ascii_case("shared")
+                || name.eq_ignore_ascii_case("client")
+            {
+                read_tree(&path, depth + 1, files, bytes);
+            }
+        } else if depth > 0
+            && let Ok(content) = fs::read(&path)
+        {
             *files += 1;
             *bytes += content.len() as u64;
         }

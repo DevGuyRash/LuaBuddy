@@ -4,7 +4,6 @@ use jni::sys::{JNIEnv as RawJni, jboolean, jobject, jvalue};
 use jni::{JNIEnv, NativeMethod};
 use std::ffi::c_void;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(crate) const DESCRIPTOR: &str =
     "(Lse/krka/kahlua/vm/KahluaTable;Lse/krka/kahlua/integration/LuaCaller;[Ljava/lang/Object;)Z";
@@ -20,15 +19,20 @@ struct Dispatcher {
 }
 
 static DISPATCHER: OnceLock<Dispatcher> = OnceLock::new();
-static HANDLER: OnceLock<(Handler, &'static [&'static str], Reporter)> = OnceLock::new();
-static REGISTERED: AtomicBool = AtomicBool::new(false);
+struct WatchedName {
+    text: &'static str,
+    length: usize,
+    encoded: jni::strings::JNIString,
+}
+
+static HANDLER: OnceLock<(Handler, Vec<WatchedName>, Reporter)> = OnceLock::new();
 
 pub(crate) fn installed() -> bool {
     registered() && HANDLER.get().is_some()
 }
 
 pub(crate) fn registered() -> bool {
-    REGISTERED.load(Ordering::Acquire)
+    crate::bridge::event_ready()
 }
 
 pub(crate) fn verify(bytecodes: &[u8]) -> Result<(), String> {
@@ -66,7 +70,6 @@ pub(crate) fn register(env: &mut JNIEnv<'_>, class: &JClass<'_>) -> Result<(), S
         }],
     )
     .map_err(|e| e.to_string())?;
-    REGISTERED.store(true, Ordering::Release);
     Ok(())
 }
 
@@ -83,6 +86,14 @@ pub(crate) fn prepare(
     if !registered() {
         return Err("native event dispatcher was not registered".into());
     }
+    let names = names
+        .iter()
+        .map(|&text| WatchedName {
+            text,
+            length: text.encode_utf16().count(),
+            encoded: text.into(),
+        })
+        .collect();
     HANDLER
         .set((handler, names, report))
         .map_err(|_| "event dispatch hook already prepared".into())
@@ -90,7 +101,11 @@ pub(crate) fn prepare(
 
 /// The event's name when anything here could care about it. Every event the
 /// game triggers passes through, so names of other lengths are never decoded.
-fn watched(env: &mut JNIEnv<'_>, event: &JObject<'_>, dispatcher: &Dispatcher) -> Option<String> {
+fn watched(
+    env: &mut JNIEnv<'_>,
+    event: &JObject<'_>,
+    dispatcher: &Dispatcher,
+) -> Option<&'static str> {
     let (_, names, _) = HANDLER.get()?;
     let name = env
         .get_field_unchecked(event, dispatcher.name, ReturnType::Object)
@@ -99,15 +114,17 @@ fn watched(env: &mut JNIEnv<'_>, event: &JObject<'_>, dispatcher: &Dispatcher) -
     let name = env.auto_local(JString::from(name));
     let length = string_length(env, &name)?;
     // Java counts a string's length in UTF-16 units.
-    if !names
-        .iter()
-        .any(|watched| watched.encode_utf16().count() == length)
-    {
+    if !names.iter().any(|watched| watched.length == length) {
         return None;
     }
-    let text = env.get_string(&name).ok()?;
-    let text: std::borrow::Cow<'_, str> = (&*text).into();
-    names.contains(&&*text).then(|| text.into_owned())
+    // SAFETY: register resolved this field with the java.lang.String descriptor,
+    // and string_length checked the local reference for null.
+    let text = unsafe { env.get_string_unchecked(&name) }.ok()?;
+    let bytes = text.to_bytes();
+    names
+        .iter()
+        .find(|name| name.encoded.to_bytes() == bytes)
+        .map(|name| name.text)
 }
 
 fn string_length(env: &JNIEnv<'_>, text: &JString<'_>) -> Option<usize> {
@@ -158,7 +175,7 @@ unsafe extern "system" fn trigger(
         let event = unsafe { JObject::from_raw(receiver) };
         let dispatcher = DISPATCHER.get().ok_or("event bridge unavailable")?;
         let name = watched(&mut env, &event, dispatcher);
-        if let Some(name) = &name {
+        if let Some(name) = name {
             observe(&mut env, name, true);
         }
         // SAFETY: The original private method is resolved on the same final
@@ -183,7 +200,7 @@ unsafe extern "system" fn trigger(
             .map_err(|e| e.to_string())?
             .z()
             .map_err(|e| e.to_string())?;
-        if let Some(name) = &name {
+        if let Some(name) = name {
             observe(&mut env, name, false);
         }
         Ok(jboolean::from(value))

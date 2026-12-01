@@ -437,7 +437,7 @@ fn source_files(directory: &Path, files: &mut Vec<PathBuf>) -> Result<(), CoreEr
             .map_err(|e| CoreError::new("source-scan", e.to_string()).at(entry.path()))?;
         if kind.is_dir() {
             source_files(&entry.path(), files)?;
-        } else if entry.path().is_file() {
+        } else if kind.is_file() || kind.is_symlink() && entry.path().is_file() {
             files.push(entry.path());
         }
     }

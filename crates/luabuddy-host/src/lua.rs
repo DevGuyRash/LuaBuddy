@@ -1,10 +1,159 @@
 use jni::{
     JNIEnv,
-    objects::{GlobalRef, JObject, JObjectArray, JString, JValue},
+    objects::{
+        GlobalRef, JClass, JMethodID, JObject, JObjectArray, JStaticFieldID, JStaticMethodID,
+        JString, JValue,
+    },
+    signature::{JavaType, Primitive, ReturnType},
+    sys::jvalue,
 };
-use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{LazyLock, OnceLock};
 
 static NIL: LazyLock<JObject<'static>> = LazyLock::new(JObject::null);
+
+/// The classes, fields and methods every Lua operation uses, resolved once.
+/// Looking each one up by name cost more than the call itself, on every frame.
+struct Handles {
+    manager: GlobalRef,
+    environment: JStaticFieldID,
+    thread: JStaticFieldID,
+    caller: JStaticFieldID,
+    table: GlobalRef,
+    rawget: JMethodID,
+    rawset: JMethodID,
+    kahlua_thread: GlobalRef,
+    tableget: JMethodID,
+    lua_caller: GlobalRef,
+    pcall: JMethodID,
+    frame: GlobalRef,
+    frame_get: JMethodID,
+    frame_push: JMethodID,
+    object: GlobalRef,
+    boolean: GlobalRef,
+    boolean_value: JMethodID,
+    yes: GlobalRef,
+    no: GlobalRef,
+    number: GlobalRef,
+    double_value: JMethodID,
+    double: GlobalRef,
+    double_of: JStaticMethodID,
+}
+
+static HANDLES: OnceLock<Handles> = OnceLock::new();
+static UNRESOLVED: AtomicBool = AtomicBool::new(false);
+
+/// The resolved handles, or None where this JVM lacks one of them; callers
+/// then look each member up by name as before.
+fn handles(env: &mut JNIEnv<'_>) -> Option<&'static Handles> {
+    if let Some(handles) = HANDLES.get() {
+        return Some(handles);
+    }
+    // A caller's pending exception is left for it; resolving waits for a clean call.
+    if UNRESOLVED.load(Ordering::Relaxed) || env.exception_check().unwrap_or(true) {
+        return None;
+    }
+    match env.with_local_frame(32, resolve) {
+        Ok(resolved) => {
+            // A thread that lost the race drops its own copy.
+            let _ = HANDLES.set(resolved);
+            HANDLES.get()
+        }
+        Err(_) => {
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+            }
+            if !UNRESOLVED.swap(true, Ordering::Relaxed) {
+                eprintln!("[LuaBuddy] Lua bridge handles are unavailable; using name lookups");
+            }
+            None
+        }
+    }
+}
+
+fn resolve(env: &mut JNIEnv<'_>) -> jni::errors::Result<Handles> {
+    let class = |env: &mut JNIEnv<'_>, name: &str| -> jni::errors::Result<GlobalRef> {
+        let class = env.find_class(name)?;
+        env.new_global_ref(class)
+    };
+    let manager = class(env, "zombie/Lua/LuaManager")?;
+    let table = class(env, "se/krka/kahlua/vm/KahluaTable")?;
+    let thread = class(env, "se/krka/kahlua/vm/KahluaThread")?;
+    let caller = class(env, "se/krka/kahlua/integration/LuaCaller")?;
+    let frame = class(env, "se/krka/kahlua/vm/LuaCallFrame")?;
+    let object = class(env, "java/lang/Object")?;
+    let boolean = class(env, "java/lang/Boolean")?;
+    let number = class(env, "java/lang/Number")?;
+    let double = class(env, "java/lang/Double")?;
+    let constant = |env: &mut JNIEnv<'_>, name: &str| -> jni::errors::Result<GlobalRef> {
+        let value = env
+            .get_static_field(as_class(&boolean), name, "Ljava/lang/Boolean;")?
+            .l()?;
+        env.new_global_ref(value)
+    };
+    let yes = constant(env, "TRUE")?;
+    let no = constant(env, "FALSE")?;
+    let object_type = "Ljava/lang/Object;";
+    Ok(Handles {
+        environment: env.get_static_field_id(
+            as_class(&manager),
+            "env",
+            "Lse/krka/kahlua/vm/KahluaTable;",
+        )?,
+        thread: env.get_static_field_id(
+            as_class(&manager),
+            "thread",
+            "Lse/krka/kahlua/vm/KahluaThread;",
+        )?,
+        caller: env.get_static_field_id(
+            as_class(&manager),
+            "caller",
+            "Lse/krka/kahlua/integration/LuaCaller;",
+        )?,
+        rawget: env.get_method_id(as_class(&table), "rawget", format!("({object_type}){object_type}"))?,
+        rawset: env.get_method_id(as_class(&table), "rawset", format!("({object_type}{object_type})V"))?,
+        tableget: env.get_method_id(
+            as_class(&thread),
+            "tableget",
+            format!("({object_type}{object_type}){object_type}"),
+        )?,
+        pcall: env.get_method_id(
+            as_class(&caller),
+            "pcall",
+            "(Lse/krka/kahlua/vm/KahluaThread;Ljava/lang/Object;[Ljava/lang/Object;)[Ljava/lang/Object;",
+        )?,
+        frame_get: env.get_method_id(as_class(&frame), "get", "(I)Ljava/lang/Object;")?,
+        frame_push: env.get_method_id(as_class(&frame), "push", "(Ljava/lang/Object;)I")?,
+        boolean_value: env.get_method_id(as_class(&boolean), "booleanValue", "()Z")?,
+        double_value: env.get_method_id(as_class(&number), "doubleValue", "()D")?,
+        double_of: env.get_static_method_id(
+            as_class(&double),
+            "valueOf",
+            "(D)Ljava/lang/Double;",
+        )?,
+        manager,
+        table,
+        kahlua_thread: thread,
+        lua_caller: caller,
+        frame,
+        object,
+        boolean,
+        yes,
+        no,
+        number,
+        double,
+    })
+}
+
+fn as_class(reference: &GlobalRef) -> &JClass<'static> {
+    reference.as_obj().into()
+}
+
+/// Whether a cached member may be called on this object: it is non-null and
+/// an instance of the class that declares the member.
+fn instance(env: &mut JNIEnv<'_>, object: &JObject<'_>, class: &GlobalRef) -> bool {
+    !object.is_null() && env.is_instance_of(object, as_class(class)).unwrap_or(false)
+}
 
 pub type Result<T> = std::result::Result<T, String>;
 
@@ -51,9 +200,18 @@ pub struct Context<'a, 'vm> {
 
 impl<'a, 'vm> Context<'a, 'vm> {
     pub fn current(env: &'a mut JNIEnv<'vm>) -> Result<Self> {
-        let environment = Self::static_value(env, "env", "Lse/krka/kahlua/vm/KahluaTable;")?;
-        let thread = Self::static_value(env, "thread", "Lse/krka/kahlua/vm/KahluaThread;")?;
-        let caller = Self::static_value(env, "caller", "Lse/krka/kahlua/integration/LuaCaller;")?;
+        let (environment, thread, caller) = match handles(env) {
+            Some(handles) => (
+                Self::cached_static(env, handles, handles.environment)?,
+                Self::cached_static(env, handles, handles.thread)?,
+                Self::cached_static(env, handles, handles.caller)?,
+            ),
+            None => (
+                Self::static_value(env, "env", "Lse/krka/kahlua/vm/KahluaTable;")?,
+                Self::static_value(env, "thread", "Lse/krka/kahlua/vm/KahluaThread;")?,
+                Self::static_value(env, "caller", "Lse/krka/kahlua/integration/LuaCaller;")?,
+            ),
+        };
         if environment.is_nil() || thread.is_nil() || caller.is_nil() {
             return Err("The game's Lua environment is unavailable".into());
         }
@@ -63,6 +221,23 @@ impl<'a, 'vm> Context<'a, 'vm> {
             thread,
             caller,
         })
+    }
+
+    fn cached_static(
+        env: &mut JNIEnv<'vm>,
+        handles: &Handles,
+        field: JStaticFieldID,
+    ) -> Result<Value> {
+        // All three fields hold objects; the type selects only the JNI accessor.
+        let object = env
+            .get_static_field_unchecked(
+                as_class(&handles.manager),
+                field,
+                JavaType::Object(String::new()),
+            )
+            .and_then(|v| v.l())
+            .map_err(|e| e.to_string())?;
+        Self::retain(env, &object)
     }
 
     fn static_value(env: &mut JNIEnv<'vm>, name: &str, signature: &str) -> Result<Value> {
@@ -120,6 +295,11 @@ impl<'a, 'vm> Context<'a, 'vm> {
     }
 
     pub fn boolean(&mut self, value: bool) -> Result<Value> {
+        // Boolean.valueOf returns these same two canonical objects.
+        if let Some(handles) = handles(self.env) {
+            let constant = if value { &handles.yes } else { &handles.no };
+            return Ok(Value(Some(constant.clone())));
+        }
         self.jni(|env| {
             let value = env
                 .call_static_method(
@@ -134,6 +314,21 @@ impl<'a, 'vm> Context<'a, 'vm> {
     }
 
     pub fn number(&mut self, value: f64) -> Result<Value> {
+        if let Some(handles) = handles(self.env) {
+            return self.jni(|env| {
+                // SAFETY: double_of is Double.valueOf(D), resolved on the Double class.
+                let value = unsafe {
+                    env.call_static_method_unchecked(
+                        as_class(&handles.double),
+                        handles.double_of,
+                        ReturnType::Object,
+                        &[jvalue { d: value }],
+                    )
+                }?
+                .l()?;
+                Value::retain(env, value)
+            });
+        }
         self.jni(|env| {
             let value = env
                 .call_static_method(
@@ -179,6 +374,23 @@ impl<'a, 'vm> Context<'a, 'vm> {
         if value.is_nil() {
             return Ok(false);
         }
+        if let Some(handles) = handles(self.env) {
+            return self.jni(|env| {
+                if !instance(env, value.object(), &handles.boolean) {
+                    return Ok(true);
+                }
+                // SAFETY: The receiver is a non-null Boolean and the ID is Boolean.booleanValue()Z.
+                unsafe {
+                    env.call_method_unchecked(
+                        value.object(),
+                        handles.boolean_value,
+                        ReturnType::Primitive(Primitive::Boolean),
+                        &[],
+                    )
+                }?
+                .z()
+            });
+        }
         self.jni(|env| {
             if env.is_instance_of(value.object(), "java/lang/Boolean")? {
                 env.call_method(value.object(), "booleanValue", "()Z", &[])?
@@ -190,7 +402,22 @@ impl<'a, 'vm> Context<'a, 'vm> {
     }
 
     pub fn numeric(&mut self, value: &Value) -> Result<f64> {
+        let cached = handles(self.env);
         self.jni(|env| {
+            if let Some(handles) = cached
+                && instance(env, value.object(), &handles.number)
+            {
+                // SAFETY: The receiver is a non-null Number and the ID is Number.doubleValue()D.
+                return unsafe {
+                    env.call_method_unchecked(
+                        value.object(),
+                        handles.double_value,
+                        ReturnType::Primitive(Primitive::Double),
+                        &[],
+                    )
+                }?
+                .d();
+            }
             env.call_method(value.object(), "doubleValue", "()D", &[])?
                 .d()
         })
@@ -237,8 +464,24 @@ impl<'a, 'vm> Context<'a, 'vm> {
         if table.is_nil() {
             return Err(format!("Tried to read {name} of a missing Lua value"));
         }
+        let cached = handles(self.env);
         self.jni(|env| {
             let key = env.new_string(name)?;
+            if let Some(handles) = cached
+                && instance(env, table.object(), &handles.table)
+            {
+                // SAFETY: The receiver implements KahluaTable, which declares rawget(Object)Object.
+                let value = unsafe {
+                    env.call_method_unchecked(
+                        table.object(),
+                        handles.rawget,
+                        ReturnType::Object,
+                        &[jvalue { l: key.as_raw() }],
+                    )
+                }?
+                .l()?;
+                return Value::retain(env, value);
+            }
             let value = env
                 .call_method(
                     table.object(),
@@ -253,8 +496,30 @@ impl<'a, 'vm> Context<'a, 'vm> {
 
     pub fn index(&mut self, table: &Value, name: &str) -> Result<Value> {
         let thread = self.thread.clone();
+        let cached = handles(self.env);
         self.jni(|env| {
             let key = env.new_string(name)?;
+            if let Some(handles) = cached
+                && instance(env, thread.object(), &handles.kahlua_thread)
+            {
+                // SAFETY: thread is an instance of the KahluaThread class that
+                // declares tableget(Object, Object)Object.
+                let value = unsafe {
+                    env.call_method_unchecked(
+                        thread.object(),
+                        handles.tableget,
+                        ReturnType::Object,
+                        &[
+                            jvalue {
+                                l: table.object().as_raw(),
+                            },
+                            jvalue { l: key.as_raw() },
+                        ],
+                    )
+                }?
+                .l()?;
+                return Value::retain(env, value);
+            }
             let value = env
                 .call_method(
                     thread.object(),
@@ -268,8 +533,28 @@ impl<'a, 'vm> Context<'a, 'vm> {
     }
 
     pub fn set(&mut self, table: &Value, name: &str, value: &Value) -> Result<()> {
+        let cached = handles(self.env);
         self.jni(|env| {
             let key = env.new_string(name)?;
+            if let Some(handles) = cached
+                && instance(env, table.object(), &handles.table)
+            {
+                // SAFETY: The receiver implements KahluaTable, which declares rawset(Object, Object)V.
+                unsafe {
+                    env.call_method_unchecked(
+                        table.object(),
+                        handles.rawset,
+                        ReturnType::Primitive(Primitive::Void),
+                        &[
+                            jvalue { l: key.as_raw() },
+                            jvalue {
+                                l: value.object().as_raw(),
+                            },
+                        ],
+                    )
+                }?;
+                return Ok(());
+            }
             env.call_method(
                 table.object(),
                 "rawset",
@@ -312,10 +597,23 @@ impl<'a, 'vm> Context<'a, 'vm> {
         }
         let caller = self.caller.clone();
         let thread = self.thread.clone();
+        let cached = handles(self.env);
         let result = self.jni(|env| {
-            let args = env.new_object_array(arguments.len() as i32, "java/lang/Object", JObject::null())?;
+            let args = match cached {
+                Some(handles) => env.new_object_array(arguments.len() as i32, as_class(&handles.object), JObject::null())?,
+                None => env.new_object_array(arguments.len() as i32, "java/lang/Object", JObject::null())?,
+            };
             for (i, arg) in arguments.iter().enumerate() { env.set_object_array_element(&args, i as i32, arg.object())?; }
-            let array = env.call_method(caller.object(), "pcall", "(Lse/krka/kahlua/vm/KahluaThread;Ljava/lang/Object;[Ljava/lang/Object;)[Ljava/lang/Object;", &[JValue::Object(thread.object()), JValue::Object(callable.object()), JValue::Object(&args)])?.l()?;
+            let checked = cached.filter(|handles| {
+                instance(env, caller.object(), &handles.lua_caller)
+                    && instance(env, thread.object(), &handles.kahlua_thread)
+            });
+            let array = match checked {
+                // SAFETY: caller is an instance of the LuaCaller class that declares
+                // pcall(KahluaThread, Object, Object[])Object[]; thread is a KahluaThread.
+                Some(handles) => unsafe { env.call_method_unchecked(caller.object(), handles.pcall, ReturnType::Array, &[jvalue { l: thread.object().as_raw() }, jvalue { l: callable.object().as_raw() }, jvalue { l: args.as_raw() }]) }?.l()?,
+                None => env.call_method(caller.object(), "pcall", "(Lse/krka/kahlua/vm/KahluaThread;Ljava/lang/Object;[Ljava/lang/Object;)[Ljava/lang/Object;", &[JValue::Object(thread.object()), JValue::Object(callable.object()), JValue::Object(&args)])?.l()?,
+            };
             let array = JObjectArray::from(array);
             let mut values = Vec::new();
             for i in 0..env.get_array_length(&array)? { let value = env.get_object_array_element(&array, i)?; values.push(Value::retain(env, value)?); }
@@ -365,12 +663,26 @@ impl<'a, 'vm> Context<'a, 'vm> {
         if !(0..=1024).contains(&count) {
             return Err("Invalid native Lua argument count".into());
         }
+        let cached = handles(self.env);
         self.jni(|env| {
+            let cached = cached.filter(|handles| instance(env, frame, &handles.frame));
             let mut args = Vec::new();
             for i in 0..count {
-                let arg = env
-                    .call_method(frame, "get", "(I)Ljava/lang/Object;", &[JValue::Int(i)])?
-                    .l()?;
+                let arg = match cached {
+                    // SAFETY: The receiver is a non-null LuaCallFrame and the ID is its get(I)Object.
+                    Some(handles) => unsafe {
+                        env.call_method_unchecked(
+                            frame,
+                            handles.frame_get,
+                            ReturnType::Object,
+                            &[jvalue { i }],
+                        )
+                    }?,
+                    None => {
+                        env.call_method(frame, "get", "(I)Ljava/lang/Object;", &[JValue::Int(i)])?
+                    }
+                }
+                .l()?;
                 args.push(Value::retain(env, arg)?);
             }
             Ok(args)
@@ -378,8 +690,25 @@ impl<'a, 'vm> Context<'a, 'vm> {
     }
 
     pub fn frame_return(&mut self, frame: &JObject<'_>, values: &[Value]) -> Result<i32> {
+        let cached = handles(self.env);
         for value in values {
             self.jni(|env| {
+                if let Some(handles) = cached
+                    && instance(env, frame, &handles.frame)
+                {
+                    // SAFETY: The receiver is a non-null LuaCallFrame and the ID is its push(Object)I.
+                    return unsafe {
+                        env.call_method_unchecked(
+                            frame,
+                            handles.frame_push,
+                            ReturnType::Primitive(Primitive::Int),
+                            &[jvalue {
+                                l: value.object().as_raw(),
+                            }],
+                        )
+                    }
+                    .map(drop);
+                }
                 env.call_method(
                     frame,
                     "push",

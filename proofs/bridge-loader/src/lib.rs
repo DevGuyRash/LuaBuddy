@@ -17,12 +17,17 @@ mod layout;
 use jni::JNIEnv;
 use jni::objects::{GlobalRef, JClass, JObject, JString, JValue};
 use jni::sys::{JNIEnv as RawJni, JavaVM, jclass, jmethodID, jobject};
+use std::cell::Cell;
 use std::ffi::{CStr, c_char, c_void};
 use std::sync::OnceLock;
 
 static SYSTEM: OnceLock<GlobalRef> = OnceLock::new();
 static SECOND: OnceLock<GlobalRef> = OnceLock::new();
 static SECOND_CLASS: OnceLock<GlobalRef> = OnceLock::new();
+thread_local! {
+    static LOADS: Cell<usize> = const { Cell::new(0) };
+    static PREPARES: Cell<usize> = const { Cell::new(0) };
+}
 
 /// # Safety
 /// A disposable JVM supplies its live invocation interface for this proof only.
@@ -40,7 +45,7 @@ pub unsafe extern "system" fn Agent_OnLoad(
         // SAFETY: Agent_OnLoad received the active JVM invocation pointer.
         let jvmti = unsafe { jvmti::Jvmti::from_vm(vm) }?;
         jvmti.enable_proof_capabilities()?;
-        jvmti.set_callbacks_full(init, breakpoint, Some(load), Some(bridge::class_prepare))
+        jvmti.set_callbacks_full(init, breakpoint, Some(load), Some(prepare))
     });
     match result {
         Ok(Ok(())) => 0,
@@ -80,7 +85,10 @@ unsafe extern "system" fn init(raw: jvmti::CallbackEnv, jni: *mut RawJni, _threa
 }
 
 fn run(env: &mut JNIEnv<'_>, jvmti: &jvmti::Jvmti) -> Result<(), Box<dyn std::error::Error>> {
-    bridge::expect_system_loader(env)?;
+    if (LOADS.get(), PREPARES.get()) != (0, 0) {
+        return Err("Class notifications arrived before the system loader was selected".into());
+    }
+    bridge::expect_system_loader(env, jvmti)?;
     let system = env
         .call_static_method(
             "java/lang/ClassLoader",
@@ -156,13 +164,9 @@ fn run(env: &mut JNIEnv<'_>, jvmti: &jvmti::Jvmti) -> Result<(), Box<dyn std::er
     if value != 0 {
         return Err("The unsupported loader's original no-op behavior changed".into());
     }
-    let event = env.find_class("zombie/Lua/Event")?;
-    let entry = env.get_method_id(&event, "trigger", events::DESCRIPTOR)?;
-    let original = env.get_method_id(&event, events::ORIGINAL, events::DESCRIPTOR)?;
-    if !events::registered() || jvmti.method_modifiers(entry.into_raw())? & 0x0100 == 0 {
-        return Err("The supported event dispatcher was not registered as native".into());
-    }
-    events::verify(&jvmti.bytecodes(original.into_raw())?)?;
+    // Load the unsupported copy while the load hook still waits for the system
+    // Event, so the bridge itself must reject this loader.
+    let hooked = LOADS.get();
     let name = env.new_string("zombie.Lua.Event")?;
     let custom = env
         .call_static_method(
@@ -176,13 +180,78 @@ fn run(env: &mut JNIEnv<'_>, jvmti: &jvmti::Jvmti) -> Result<(), Box<dyn std::er
             ],
         )?
         .l()?;
+    if LOADS.get() == hooked {
+        return Err("The unsupported loader's Event loaded after the load hook stopped".into());
+    }
     let custom = JClass::from(custom);
     let entry = env.get_method_id(&custom, "trigger", events::DESCRIPTOR)?;
     if jvmti.method_modifiers(entry.into_raw())? & 0x0100 != 0 {
         return Err("The unsupported loader's event dispatcher was transformed".into());
     }
     events::verify(&jvmti.bytecodes(entry.into_raw())?)?;
+    let event = env.find_class("zombie/Lua/Event")?;
+    let entry = env.get_method_id(&event, "trigger", events::DESCRIPTOR)?;
+    let original = env.get_method_id(&event, events::ORIGINAL, events::DESCRIPTOR)?;
+    if !events::registered() || jvmti.method_modifiers(entry.into_raw())? & 0x0100 == 0 {
+        return Err("The supported event dispatcher was not registered as native".into());
+    }
+    events::verify(&jvmti.bytecodes(original.into_raw())?)?;
+    // A fresh defining loader guarantees this thread really loads and prepares
+    // another game class even if the earlier isolated loader already used it.
+    let late_loader = env.new_object(
+        "java/net/URLClassLoader",
+        "([Ljava/net/URL;Ljava/lang/ClassLoader;)V",
+        &[JValue::Object(&urls), JValue::Object(&JObject::null())],
+    )?;
+    let before = (LOADS.get(), PREPARES.get());
+    if before.0 == 0 || before.1 == 0 {
+        return Err("Expected both class notifications during bridge setup".into());
+    }
+    let late_class = env
+        .call_static_method(
+            "java/lang/Class",
+            "forName",
+            "(Ljava/lang/String;ZLjava/lang/ClassLoader;)Ljava/lang/Class;",
+            &[
+                JValue::Object(&name),
+                JValue::Bool(1),
+                JValue::Object(&late_loader),
+            ],
+        )?
+        .l()?;
+    let actual_loader = env
+        .call_method(
+            &late_class,
+            "getClassLoader",
+            "()Ljava/lang/ClassLoader;",
+            &[],
+        )?
+        .l()?;
+    if !env.is_same_object(&actual_loader, &late_loader)? {
+        return Err("Late game class did not use the fresh defining loader".into());
+    }
+    let after = (LOADS.get(), PREPARES.get());
+    if after != before {
+        return Err(
+            format!("Bridge class notifications continued: {before:?} -> {after:?}").into(),
+        );
+    }
+    eprintln!(
+        "[LuaBuddy bridge loader proof] PASS class load/prepare callbacks on the loading thread: 0/0 before setup, {}/{} during setup, 0/0 for fresh game class after registration",
+        before.0, before.1
+    );
     Ok(())
+}
+
+unsafe extern "system" fn prepare(
+    raw: jvmti::CallbackEnv,
+    jni: *mut RawJni,
+    thread: jobject,
+    class: jclass,
+) {
+    PREPARES.set(PREPARES.get() + 1);
+    // SAFETY: Every argument is forwarded unchanged from this ClassPrepare callback.
+    unsafe { bridge::class_prepare(raw, jni, thread, class) };
 }
 
 unsafe extern "system" fn load(
@@ -197,6 +266,7 @@ unsafe extern "system" fn load(
     new_length: *mut i32,
     new_bytes: *mut *mut u8,
 ) {
+    LOADS.set(LOADS.get() + 1);
     let result = std::panic::catch_unwind(|| -> Result<(), String> {
         if new_length.is_null() || new_bytes.is_null() {
             return Err("Null class hook outputs".into());
