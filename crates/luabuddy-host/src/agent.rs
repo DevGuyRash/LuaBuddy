@@ -14,10 +14,17 @@ pub(crate) unsafe fn start(vm: *mut JavaVM) -> Result<(), String> {
     // Holding breakpoint support makes HotSpot compile the whole game less
     // efficiently, and only approved native extensions use it. Reserve it
     // only when the store already holds an extension approved to run. A
-    // property the JVM cannot report counts as unset.
-    let read = |key| jvmti.system_property(key).ok().flatten();
-    let store = crate::extensions::store_root(read(property::EXTENSIONS), read(property::CONFIG));
-    if store.is_some_and(|store| crate::extensions::approved_at_launch(&store)) {
+    // property the JVM cannot report, or reports in an encoding other than
+    // UTF-8, could name a store Java still finds, so it reserves support.
+    let wanted = match (
+        jvmti.system_property(property::EXTENSIONS),
+        jvmti.system_property(property::CONFIG),
+    ) {
+        (Ok(extensions), Ok(config)) => crate::extensions::store_root(extensions, config)
+            .is_some_and(|store| crate::extensions::approved_at_launch(&store)),
+        _ => true,
+    };
+    if wanted {
         match jvmti.enable_breakpoint_capabilities() {
             Ok(()) => crate::patcher::set_breakpoints(Breakpoints::Held),
             Err(error) => {
@@ -47,12 +54,18 @@ unsafe extern "system" fn vm_init(raw: CallbackEnv, jni: *mut RawJni, _thread: j
         let jvmti = unsafe { Jvmti::from_raw(raw) };
         crate::log::start(&env);
         crate::bridge::expect_system_loader(&mut env, &jvmti)?;
-        crate::events::prepare(
+        let lifecycle = crate::events::prepare(
             &mut env,
             crate::runtime::event,
             &crate::runtime::EVENTS,
             |error| crate::log::error("lifecycle.failed", error).write(),
-        )?;
+        );
+        // SteamWorkshop still loads now, so the class hooks can settle and stop
+        // even when lifecycle observation failed.
+        if lifecycle.is_err() && matches!(env.exception_check(), Ok(true)) {
+            let _ = env.exception_describe();
+            let _ = env.exception_clear();
+        }
         if let Err(error) = crate::download_events::prepare(&mut env) {
             if matches!(env.exception_check(), Ok(true)) {
                 let _ = env.exception_clear();
@@ -63,6 +76,7 @@ unsafe extern "system" fn vm_init(raw: CallbackEnv, jni: *mut RawJni, _thread: j
             )
             .write();
         }
+        lifecycle?;
         crate::log::info("agent.started", "Waiting for the game's Lua to start")
             .with(serde_json::json!({ "version": env!("CARGO_PKG_VERSION") }))
             .write();

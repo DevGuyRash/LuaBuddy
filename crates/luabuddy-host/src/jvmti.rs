@@ -253,12 +253,15 @@ impl Jvmti {
             return Ok(None);
         }
         // SAFETY: Successful GetSystemProperty returns a NUL-terminated
-        // Modified UTF-8 allocation owned by this environment.
-        let result =
-            std::borrow::Cow::<str>::from(unsafe { jni::strings::JNIStr::from_ptr(value) })
-                .into_owned();
+        // allocation owned by this environment. HotSpot copies the launch
+        // option's platform bytes, so anything but UTF-8 is reported as such.
+        let result = unsafe { std::ffi::CStr::from_ptr(value) }
+            .to_str()
+            .map(str::to_owned);
         self.deallocate(value.cast())?;
-        Ok(Some(result))
+        result
+            .map(Some)
+            .map_err(|_| format!("{} is not UTF-8", key.to_string_lossy()))
     }
 
     pub(crate) fn local_object(&self, thread: jobject, slot: i32) -> Result<jobject, String> {
