@@ -1,7 +1,7 @@
 use crate::{CoreError, ModId, ReplayEvent};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -156,9 +156,22 @@ impl DiagnosticReport {
             // the disk can take a large part of a second on a busy disk, and the
             // game waits for this thread, so another thread does that.
             Ok(file) => {
-                let _ = std::thread::Builder::new()
+                let report = |file: std::io::Result<File>, destination: &Path| {
+                    if let Err(error) = file.and_then(|file| file.sync_all()) {
+                        eprintln!(
+                            "[LuaBuddy] {} could not be flushed to the disk: {error}",
+                            destination.display()
+                        );
+                    }
+                };
+                let owned = destination.to_owned();
+                let started = std::thread::Builder::new()
                     .name("LuaBuddy diagnostics".into())
-                    .spawn(move || file.sync_all());
+                    .spawn(move || report(Ok(file), &owned));
+                // Without a thread, flush the renamed report here rather than not at all.
+                if started.is_err() {
+                    report(File::open(destination), destination);
+                }
                 Ok(())
             }
             Err(error) => {

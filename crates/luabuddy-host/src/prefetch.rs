@@ -21,13 +21,15 @@ static RUNNING: AtomicBool = AtomicBool::new(false);
 
 /// Failing to read ahead changes nothing but the time loading takes.
 pub fn start(context: &mut Context<'_, '_>) {
-    if RUNNING.load(Ordering::Relaxed) {
-        return;
-    }
     // Only a multiplayer client restores mods, so only its world compiles them.
+    // Anywhere else, such as the menu, what was compiled is released, even while
+    // a pass from an abandoned join is still running.
     let client = game::client(context).unwrap_or(false);
     if !client {
         crate::compile::clear();
+    }
+    if RUNNING.load(Ordering::Relaxed) {
+        return;
     }
     let mut profiles = match selections::configured(context) {
         Ok(profiles) => profiles,
@@ -85,16 +87,19 @@ pub fn start(context: &mut Context<'_, '_>) {
                 let threads = std::thread::available_parallelism()
                     .map_or(1, |count| usize::from(count) / 4)
                     .clamp(1, 4);
-                let (compiled, earlier) =
+                let done =
                     crate::runtime::precompile(&vm, &mods, &active, templates.as_deref(), threads);
                 log::debug(
                     "prefetch.compiled",
                     "Compiled the selected mods' files ahead of loading them",
                 )
                 .took(started.elapsed())
-                .with(
-                    json!({ "compiled": compiled, "compiledBefore": earlier, "threads": threads }),
-                )
+                .with(json!({
+                    "compiled": done.compiled,
+                    "compiledBefore": done.earlier,
+                    "failed": done.failed,
+                    "threads": threads,
+                }))
                 .write();
             }
             RUNNING.store(false, Ordering::Relaxed);

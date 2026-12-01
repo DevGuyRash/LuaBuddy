@@ -21,6 +21,7 @@ use luabuddy_core::{
         ActivationPermit, Candidate, CleanupDecision, CleanupOutcome, GenerationState, Operation,
         OperationToken, PreparedGeneration, RequestContext,
     },
+    profile::LivePolicy,
     resolve,
     source::{Glob, ModuleKey, Owner, Source, patch_files, read_patches, scan_sources},
 };
@@ -496,7 +497,11 @@ impl Run<'_> {
         let compiling = Instant::now();
         let mut compiled = Vec::new();
         let mut patched = patched;
-        let mut chunks = files.compiled.map(Vec::into_iter);
+        // While the game's event rewriting is on, compile here as it would.
+        let mut chunks = files
+            .compiled
+            .filter(|_| !crate::compile::rewriting(context))
+            .map(Vec::into_iter);
         let (mut worked, mut reused) = (Duration::ZERO, 0);
         for source in &sources {
             let filename = script_name(&source.filename);
@@ -980,7 +985,11 @@ impl Run<'_> {
         stage(self.session_id, id, "translations", None)?;
         let prepared = self.translations.remove(id);
         let added = steps.time("translations", || match prepared {
-            Some(prepared) => game::add_translations(context, &prepared?),
+            // Read again here if a preload changed the game's language.
+            Some(prepared) => match game::add_translations(context, &prepared?)? {
+                Some(added) => Ok(added),
+                None => game::translations(context, &candidate.profile.roots),
+            },
             None => game::translations(context, &candidate.profile.roots),
         })?;
         steps.note("translations", json!(added));
@@ -1458,15 +1467,30 @@ enum Done {
 /// patching runs again when the mods load; a file whose text or name has
 /// changed by then is simply compiled anew. Returns the files compiled now
 /// and those already compiled before.
+/// What one ahead-of-time pass did.
+pub struct AheadOfTime {
+    /// Files compiled now.
+    pub compiled: usize,
+    /// Files compiled by an earlier pass.
+    pub earlier: usize,
+    /// Files that did not compile, or were not reached.
+    pub failed: usize,
+}
+
 pub fn precompile(
     vm: &jni::JavaVM,
     mods: &[(Profile, Vec<PathBuf>)],
     active: &BTreeSet<ModId>,
     templates: Option<&Path>,
     threads: usize,
-) -> (usize, usize) {
+) -> AheadOfTime {
+    let since = crate::compile::generation();
     let mut texts = Vec::new();
-    for (profile, roots) in mods {
+    // A mod that only the game's own start loads is never restored.
+    for (profile, roots) in mods
+        .iter()
+        .filter(|(profile, _)| profile.live != Some(LivePolicy::Startup))
+    {
         let Ok(mut sources) = scan_sources(profile, roots, active) else {
             continue;
         };
@@ -1482,23 +1506,34 @@ pub fn precompile(
     let earlier = keys.len().saturating_sub(texts.len());
     texts.sort_unstable_by_key(|text| std::cmp::Reverse(text.2.len()));
     let next = AtomicUsize::new(0);
+    let compiled = AtomicUsize::new(0);
     std::thread::scope(|scope| {
         for _ in 0..threads.clamp(1, texts.len().max(1)) {
             scope.spawn(|| {
                 let Ok(mut env) = vm.attach_current_thread() else {
                     return;
                 };
-                while let Some((_, filename, text)) =
-                    texts.get(next.fetch_add(1, Ordering::Relaxed))
+                // A return to the menu releases everything; stop compiling then.
+                while crate::compile::generation() == since
+                    && let Some((_, filename, text)) =
+                        texts.get(next.fetch_add(1, Ordering::Relaxed))
                 {
-                    let _ = crate::compile::chunk(&mut env, filename, text);
+                    let chunk = crate::compile::chunk(&mut env, filename, text);
+                    if chunk.prototype.is_ok() {
+                        compiled.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
             });
         }
     });
     // Whatever this selection no longer reads is released.
-    crate::compile::retain(&keys);
-    (texts.len(), earlier)
+    crate::compile::retain(&keys, since);
+    let compiled = compiled.into_inner();
+    AheadOfTime {
+        compiled,
+        earlier,
+        failed: texts.len() - compiled,
+    }
 }
 
 #[derive(Default)]

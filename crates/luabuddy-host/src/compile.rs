@@ -14,12 +14,13 @@
 use crate::lua::{self, Context, Result, Value};
 use jni::{
     JNIEnv,
-    objects::{GlobalRef, JClass, JMethodID, JStaticMethodID},
+    objects::{GlobalRef, JClass, JMethodID, JStaticFieldID, JStaticMethodID},
     signature::{Primitive, ReturnType},
     sys::jvalue,
 };
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -48,6 +49,8 @@ struct Handles {
     compile: JStaticMethodID,
     closure: GlobalRef,
     closure_new: JMethodID,
+    compiler: GlobalRef,
+    rewrite: JStaticFieldID,
 }
 
 static HANDLES: OnceLock<Option<Handles>> = OnceLock::new();
@@ -97,6 +100,7 @@ fn resolve(env: &mut JNIEnv<'_>) -> jni::errors::Result<Handles> {
     let buffered = class(env, "java/io/BufferedReader")?;
     let lexer = class(env, "org/luaj/kahluafork/compiler/LexState")?;
     let closure = class(env, "se/krka/kahlua/vm/LuaClosure")?;
+    let compiler = class(env, "se/krka/kahlua/luaj/compiler/LuaCompiler")?;
     Ok(Handles {
         stream_new: env.get_method_id(as_class(&stream), "<init>", "([B)V")?,
         reader_new: env.get_method_id(as_class(&reader), "<init>", "(Ljava/io/InputStream;)V")?,
@@ -112,11 +116,13 @@ fn resolve(env: &mut JNIEnv<'_>) -> jni::errors::Result<Handles> {
             "<init>",
             "(Lse/krka/kahlua/vm/Prototype;Lse/krka/kahlua/vm/KahluaTable;)V",
         )?,
+        rewrite: env.get_static_field_id(as_class(&compiler), "rewriteEvents", "Z")?,
         stream,
         reader,
         buffered,
         lexer,
         closure,
+        compiler,
     })
 }
 
@@ -129,15 +135,28 @@ pub fn known(key: &Key) -> bool {
     compiled().contains_key(key)
 }
 
-/// Keeps only the prototypes for these keys, so files no longer selected or
-/// since edited are released.
-pub fn retain(keys: &std::collections::HashSet<Key>) {
-    compiled().retain(|key, slot| matches!(slot, Slot::Compiling) || keys.contains(key));
+/// Counts releases, so work begun before one keeps nothing after it.
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// The current generation, to hand to [`retain`] after a pass.
+pub fn generation() -> u64 {
+    GENERATION.load(Ordering::Acquire)
 }
 
-/// Releases every kept prototype.
+/// Keeps only the prototypes for these keys, so files no longer selected or
+/// since edited are released, unless everything was released since `since`.
+pub fn retain(keys: &std::collections::HashSet<Key>, since: u64) {
+    let mut slots = compiled();
+    if generation() == since {
+        slots.retain(|key, slot| matches!(slot, Slot::Compiling) || keys.contains(key));
+    }
+}
+
+/// Releases every kept prototype; compilations under way keep nothing.
 pub fn clear() {
-    compiled().retain(|_, slot| matches!(slot, Slot::Compiling));
+    let mut slots = compiled();
+    GENERATION.fetch_add(1, Ordering::AcqRel);
+    slots.retain(|_, slot| matches!(slot, Slot::Compiling));
 }
 
 /// One file's compilation, reused or made now.
@@ -171,6 +190,7 @@ pub fn chunk(env: &mut JNIEnv<'_>, filename: &str, text: &str) -> Chunk {
         }
     }
     slots.insert(key, Slot::Compiling);
+    let since = generation();
     drop(slots);
     // Whatever happens, waiting threads must hear that this one is done.
     let claim = Claim { key, finished };
@@ -178,7 +198,10 @@ pub fn chunk(env: &mut JNIEnv<'_>, filename: &str, text: &str) -> Chunk {
     let prototype = prototype(env, filename, text);
     let took = started.elapsed();
     if let Ok(prototype) = &prototype {
-        compiled().insert(key, Slot::Ready(prototype.clone()));
+        let mut slots = compiled();
+        if generation() == since {
+            slots.insert(key, Slot::Ready(prototype.clone()));
+        }
     }
     drop(claim);
     Chunk {
@@ -267,6 +290,28 @@ fn prototype(env: &mut JNIEnv<'_>, filename: &str, text: &str) -> Result<GlobalR
         Ok(prototype) => Ok(prototype),
         Err(error) => Err(lua::failure(env, error)),
     }
+}
+
+/// Whether the game's event rewriting is switched on. The game sets it while it
+/// reloads a file of its own and leaves it on when that file fails to compile.
+/// A closure made while it is on replaces registered callbacks whose function
+/// matches by file and name; the prototype's names then decide what matches,
+/// so a source compiled ahead, already named after its file, must instead be
+/// compiled and named on the game's thread, in the order `loadstring` uses.
+pub fn rewriting(context: &mut Context<'_, '_>) -> bool {
+    let Some(handles) = handles() else {
+        return false;
+    };
+    context
+        .jni(|env| {
+            env.get_static_field_unchecked(
+                as_class(&handles.compiler),
+                handles.rewrite,
+                jni::signature::JavaType::Primitive(Primitive::Boolean),
+            )?
+            .z()
+        })
+        .unwrap_or(true)
 }
 
 /// Makes the closure the game's loader would, bound to the current environment.

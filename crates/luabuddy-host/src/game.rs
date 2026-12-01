@@ -937,12 +937,16 @@ pub fn remove_callbacks(
 /// Adds the mod's translations, returning how many entries it supplied.
 pub fn translations(context: &mut Context<'_, '_>, roots: &[PathBuf]) -> Result<usize> {
     let prepared = context.jni(|env| read_translations(env, roots))?;
-    add_translations(context, &prepared)
+    add_translations(context, &prepared)?
+        .ok_or_else(|| "The game's language changed while its translations were read".into())
 }
 
 /// A mod's translations, read and merged by the game's own parser but not yet
-/// added to the game's tables.
-pub struct Translations(Vec<(jni::objects::GlobalRef, jni::objects::GlobalRef)>);
+/// added to the game's tables, with the languages they were read for.
+pub struct Translations {
+    languages: Vec<jni::objects::GlobalRef>,
+    sections: Vec<(jni::objects::GlobalRef, jni::objects::GlobalRef)>,
+}
 
 /// Reads the mod's translations with the game's parser. It touches nothing the
 /// game reads, so it runs on any attached thread; adding them stays on the
@@ -954,10 +958,9 @@ pub fn prepare_translations(env: &mut jni::JNIEnv<'_>, roots: &[PathBuf]) -> Res
     }
 }
 
-fn read_translations(
-    env: &mut jni::JNIEnv<'_>,
-    roots: &[PathBuf],
-) -> jni::errors::Result<Translations> {
+/// The game's current language, the languages it falls back to in order, and
+/// its default language, as the game's own translation loader walks them.
+fn languages(env: &mut jni::JNIEnv<'_>) -> jni::errors::Result<Vec<jni::objects::GlobalRef>> {
     let mut languages: Vec<jni::objects::GlobalRef> = Vec::new();
     let mut language = env
         .call_static_method(
@@ -999,6 +1002,14 @@ fn read_translations(
     if !same_as_any(env, &languages, &fallback)? {
         languages.push(env.new_global_ref(fallback)?);
     }
+    Ok(languages)
+}
+
+fn read_translations(
+    env: &mut jni::JNIEnv<'_>,
+    roots: &[PathBuf],
+) -> jni::errors::Result<Translations> {
+    let languages = languages(env)?;
     let maps = env
         .get_static_field("zombie/core/Translator", "BY_NAME", "Ljava/util/Map;")?
         .l()?;
@@ -1046,17 +1057,33 @@ fn read_translations(
             Ok(())
         })?;
     }
-    Ok(Translations(prepared))
+    Ok(Translations {
+        languages,
+        sections: prepared,
+    })
 }
 
-/// Adds translations read earlier, returning how many entries they supplied.
-pub fn add_translations(context: &mut Context<'_, '_>, prepared: &Translations) -> Result<usize> {
+/// Adds translations read earlier, returning how many entries they supplied,
+/// or nothing when the game's languages have changed since they were read.
+pub fn add_translations(
+    context: &mut Context<'_, '_>,
+    prepared: &Translations,
+) -> Result<Option<usize>> {
     context.jni(|env| {
+        let current = languages(env)?;
+        if current.len() != prepared.languages.len() {
+            return Ok(None);
+        }
+        for (now, then) in current.iter().zip(&prepared.languages) {
+            if !env.is_same_object(now.as_obj(), then.as_obj())? {
+                return Ok(None);
+            }
+        }
         let maps = env
             .get_static_field("zombie/core/Translator", "BY_NAME", "Ljava/util/Map;")?
             .l()?;
         let mut added = 0;
-        for (section, merged) in &prepared.0 {
+        for (section, merged) in &prepared.sections {
             added += env
                 .call_method(merged.as_obj(), "size", "()I", &[])?
                 .i()?
@@ -1076,7 +1103,7 @@ pub fn add_translations(context: &mut Context<'_, '_>, prepared: &Translations) 
                 &[JValue::Object(merged.as_obj())],
             )?;
         }
-        Ok(added)
+        Ok(Some(added))
     })
 }
 
