@@ -164,13 +164,9 @@ fn run(env: &mut JNIEnv<'_>, jvmti: &jvmti::Jvmti) -> Result<(), Box<dyn std::er
     if value != 0 {
         return Err("The unsupported loader's original no-op behavior changed".into());
     }
-    let event = env.find_class("zombie/Lua/Event")?;
-    let entry = env.get_method_id(&event, "trigger", events::DESCRIPTOR)?;
-    let original = env.get_method_id(&event, events::ORIGINAL, events::DESCRIPTOR)?;
-    if !events::registered() || jvmti.method_modifiers(entry.into_raw())? & 0x0100 == 0 {
-        return Err("The supported event dispatcher was not registered as native".into());
-    }
-    events::verify(&jvmti.bytecodes(original.into_raw())?)?;
+    // Load the unsupported copy while the load hook still waits for the system
+    // Event, so the bridge itself must reject this loader.
+    let hooked = LOADS.get();
     let name = env.new_string("zombie.Lua.Event")?;
     let custom = env
         .call_static_method(
@@ -184,12 +180,22 @@ fn run(env: &mut JNIEnv<'_>, jvmti: &jvmti::Jvmti) -> Result<(), Box<dyn std::er
             ],
         )?
         .l()?;
+    if LOADS.get() == hooked {
+        return Err("The unsupported loader's Event loaded after the load hook stopped".into());
+    }
     let custom = JClass::from(custom);
     let entry = env.get_method_id(&custom, "trigger", events::DESCRIPTOR)?;
     if jvmti.method_modifiers(entry.into_raw())? & 0x0100 != 0 {
         return Err("The unsupported loader's event dispatcher was transformed".into());
     }
     events::verify(&jvmti.bytecodes(entry.into_raw())?)?;
+    let event = env.find_class("zombie/Lua/Event")?;
+    let entry = env.get_method_id(&event, "trigger", events::DESCRIPTOR)?;
+    let original = env.get_method_id(&event, events::ORIGINAL, events::DESCRIPTOR)?;
+    if !events::registered() || jvmti.method_modifiers(entry.into_raw())? & 0x0100 == 0 {
+        return Err("The supported event dispatcher was not registered as native".into());
+    }
+    events::verify(&jvmti.bytecodes(original.into_raw())?)?;
     // A fresh defining loader guarantees this thread really loads and prepares
     // another game class even if the earlier isolated loader already used it.
     let late_loader = env.new_object(

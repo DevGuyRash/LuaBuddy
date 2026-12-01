@@ -22,7 +22,9 @@ struct Handles {
     table: GlobalRef,
     rawget: JMethodID,
     rawset: JMethodID,
+    kahlua_thread: GlobalRef,
     tableget: JMethodID,
+    lua_caller: GlobalRef,
     pcall: JMethodID,
     frame: GlobalRef,
     frame_get: JMethodID,
@@ -61,7 +63,9 @@ fn handles(env: &mut JNIEnv<'_>) -> Option<&'static Handles> {
             if env.exception_check().unwrap_or(false) {
                 let _ = env.exception_clear();
             }
-            UNRESOLVED.store(true, Ordering::Relaxed);
+            if !UNRESOLVED.swap(true, Ordering::Relaxed) {
+                eprintln!("[LuaBuddy] Lua bridge handles are unavailable; using name lookups");
+            }
             None
         }
     }
@@ -129,6 +133,8 @@ fn resolve(env: &mut JNIEnv<'_>) -> jni::errors::Result<Handles> {
         )?,
         manager,
         table,
+        kahlua_thread: thread,
+        lua_caller: caller,
         frame,
         object,
         boolean,
@@ -493,9 +499,11 @@ impl<'a, 'vm> Context<'a, 'vm> {
         let cached = handles(self.env);
         self.jni(|env| {
             let key = env.new_string(name)?;
-            if let Some(handles) = cached {
-                // SAFETY: thread was read from LuaManager's KahluaThread field, the class
-                // that declares tableget(Object, Object)Object.
+            if let Some(handles) = cached
+                && instance(env, thread.object(), &handles.kahlua_thread)
+            {
+                // SAFETY: thread is an instance of the KahluaThread class that
+                // declares tableget(Object, Object)Object.
                 let value = unsafe {
                     env.call_method_unchecked(
                         thread.object(),
@@ -596,9 +604,13 @@ impl<'a, 'vm> Context<'a, 'vm> {
                 None => env.new_object_array(arguments.len() as i32, "java/lang/Object", JObject::null())?,
             };
             for (i, arg) in arguments.iter().enumerate() { env.set_object_array_element(&args, i as i32, arg.object())?; }
-            let array = match cached {
-                // SAFETY: caller was read from LuaManager's LuaCaller field, the class that
-                // declares pcall(KahluaThread, Object, Object[])Object[]; thread is that KahluaThread.
+            let checked = cached.filter(|handles| {
+                instance(env, caller.object(), &handles.lua_caller)
+                    && instance(env, thread.object(), &handles.kahlua_thread)
+            });
+            let array = match checked {
+                // SAFETY: caller is an instance of the LuaCaller class that declares
+                // pcall(KahluaThread, Object, Object[])Object[]; thread is a KahluaThread.
                 Some(handles) => unsafe { env.call_method_unchecked(caller.object(), handles.pcall, ReturnType::Array, &[jvalue { l: thread.object().as_raw() }, jvalue { l: callable.object().as_raw() }, jvalue { l: args.as_raw() }]) }?.l()?,
                 None => env.call_method(caller.object(), "pcall", "(Lse/krka/kahlua/vm/KahluaThread;Ljava/lang/Object;[Ljava/lang/Object;)[Ljava/lang/Object;", &[JValue::Object(thread.object()), JValue::Object(callable.object()), JValue::Object(&args)])?.l()?,
             };
