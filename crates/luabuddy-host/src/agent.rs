@@ -1,6 +1,8 @@
 use crate::jvmti::{CallbackEnv, Jvmti};
+use crate::patcher::Breakpoints;
 use jni::JNIEnv;
 use jni::sys::{JNIEnv as RawJni, JavaVM, jmethodID, jobject};
+use luabuddy_core::property;
 
 /// # Safety
 /// The invocation pointer is supplied by this JVM's Agent_OnLoad call.
@@ -9,12 +11,24 @@ pub(crate) unsafe fn start(vm: *mut JavaVM) -> Result<(), String> {
     // from_vm checks the native ABI before accessing the invocation table.
     let jvmti = unsafe { Jvmti::from_vm(vm) }?;
     jvmti.enable_required_capabilities()?;
-    if let Err(error) = jvmti.enable_breakpoint_capabilities() {
-        crate::log::warn(
-            "agent.limited",
-            format!("Native patches and Workshop downloads are unavailable: another agent holds the JVM's breakpoints ({error})"),
-        )
-        .write();
+    // Holding breakpoint support makes HotSpot compile the whole game less
+    // efficiently, and only approved native extensions use it. Reserve it
+    // only when the store already holds an extension approved to run. A
+    // property the JVM cannot report counts as unset.
+    let read = |key| jvmti.system_property(key).ok().flatten();
+    let store = crate::extensions::store_root(read(property::EXTENSIONS), read(property::CONFIG));
+    if store.is_some_and(|store| crate::extensions::approved_at_launch(&store)) {
+        match jvmti.enable_breakpoint_capabilities() {
+            Ok(()) => crate::patcher::set_breakpoints(Breakpoints::Held),
+            Err(error) => {
+                crate::patcher::set_breakpoints(Breakpoints::Unavailable);
+                crate::log::warn(
+                    "agent.limited",
+                    format!("Native extensions are unavailable: another agent holds the JVM's breakpoints ({error})"),
+                )
+                .write();
+            }
+        }
     }
     crate::patcher::initialize(&jvmti)?;
     jvmti.set_callbacks_full(
@@ -39,7 +53,7 @@ unsafe extern "system" fn vm_init(raw: CallbackEnv, jni: *mut RawJni, _thread: j
             &crate::runtime::EVENTS,
             |error| crate::log::error("lifecycle.failed", error).write(),
         )?;
-        if let Err(error) = crate::download_events::prepare(&mut env, &jvmti) {
+        if let Err(error) = crate::download_events::prepare(&mut env) {
             if matches!(env.exception_check(), Ok(true)) {
                 let _ = env.exception_clear();
             }
@@ -65,10 +79,6 @@ unsafe extern "system" fn breakpoint(
     location: i64,
 ) {
     let outcome = std::panic::catch_unwind(|| -> Result<(), String> {
-        // SAFETY: The download observer receives the same callback-local environment and event thread.
-        if unsafe { crate::download_events::dispatch(raw, thread, method) }? {
-            return Ok(());
-        }
         // SAFETY: The patch backend receives the JVM's callback-local event handles.
         if unsafe { crate::patcher::dispatch(raw, jni, thread, method, location) }? {
             return Ok(());

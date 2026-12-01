@@ -363,6 +363,13 @@ fn startup<'vm>(env: &mut JNIEnv<'vm>) -> Result<JObject<'vm>> {
 }
 
 fn retry(env: &mut JNIEnv<'_>, state: &JObject<'_>) -> Result<()> {
+    if !retry_succeeds(env, state)? {
+        return Err("Explicit patch retry was refused".into());
+    }
+    Ok(())
+}
+
+fn retry_succeeds(env: &mut JNIEnv<'_>, state: &JObject<'_>) -> Result<bool> {
     let function = rawget(env, state, "retryPatches")?;
     if function.is_null() {
         return Err("Normal product has no explicit approved-patch retry callable".into());
@@ -383,10 +390,101 @@ fn retry(env: &mut JNIEnv<'_>, state: &JObject<'_>) -> Result<()> {
             &[JValue::Object(&function), JValue::Object(&args)],
         )?
         .l()?;
-    if !env.call_method(result, "booleanValue", "()Z", &[])?.z()? {
-        return Err("Explicit patch retry was refused".into());
-    }
+    Ok(env.call_method(result, "booleanValue", "()Z", &[])?.z()?)
+}
+
+/// The approval manifests, fingerprinted against the actual JVM's classes by
+/// a separate JVM without LuaBuddy, so each case can approve before its own
+/// JVM starts.
+struct Manifests {
+    math: ExtensionManifest,
+    observer: ExtensionManifest,
+    marker: ExtensionManifest,
+    deferred: ExtensionManifest,
+}
+
+fn jvm_options<'a>(game: &Path, home: &Path) -> Result<InitArgsBuilder<'a>> {
+    Ok(InitArgsBuilder::new()
+        .version(JNIVersion::V8)
+        .option(format!(
+            "-Djava.class.path={}",
+            game.join("projectzomboid.jar").display()
+        ))
+        .option(format!(
+            "-Djava.library.path={}",
+            game.join("natives").display()
+        ))
+        .option(format!("-Duser.home={}", home.display()))
+        .option("-Dzomboid.steam=0")
+        .option("-Xcheck:jni")
+        .option("-Xverify:all")
+        .option("--enable-native-access=ALL-UNNAMED"))
+}
+
+fn write_manifests(game: &Path, artifacts: &Path) -> Result<()> {
+    let home = artifacts.join("manifest-home");
+    fs::create_dir(&home)?;
+    let options = jvm_options(game, &home)?.build()?;
+    std::env::set_current_dir(game)?;
+    let vm = JavaVM::new(options)?;
+    let mut env = vm.attach_current_thread()?;
+    let math = manifest(
+        &mut env,
+        "math-guard",
+        &artifacts.join("math.so"),
+        ["java/lang/Math", "abs", "(I)I", "bootstrap"],
+        HookKind::Replace,
+        Privilege::ReplaceMethods,
+    )?;
+    let observer = manifest(
+        &mut env,
+        "string-observer",
+        &artifacts.join("observer.so"),
+        [
+            "zombie/util/StringUtils",
+            "isNullOrEmpty",
+            "(Ljava/lang/String;)Z",
+            "system",
+        ],
+        HookKind::Before,
+        Privilege::ObserveMethods,
+    )?;
+    let marker = |env: &mut JNIEnv<'_>, target| {
+        manifest(
+            env,
+            "marker-extension",
+            &artifacts.join("marker.so"),
+            target,
+            HookKind::Before,
+            Privilege::ObserveMethods,
+        )
+    };
+    let deferred = marker(
+        &mut env,
+        ["zombie/util/FrameDelay", "update", "()Z", "system"],
+    )?;
+    let marker = marker(&mut env, ["java/lang/Math", "abs", "(I)I", "bootstrap"])?;
+    fs::write(
+        artifacts.join("manifests.json"),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "math": math, "observer": observer, "marker": marker, "deferred": deferred
+        }))?,
+    )?;
+    println!("PASS approval manifests fingerprinted by a JVM without LuaBuddy");
     Ok(())
+}
+
+fn read_manifests(artifacts: &Path) -> Result<Manifests> {
+    let mut all: serde_json::Value =
+        serde_json::from_slice(&fs::read(artifacts.join("manifests.json"))?)?;
+    let mut take =
+        |name: &str| -> Result<ExtensionManifest> { Ok(serde_json::from_value(all[name].take())?) };
+    Ok(Manifests {
+        math: take("math")?,
+        observer: take("observer")?,
+        marker: take("marker")?,
+        deferred: take("deferred")?,
+    })
 }
 
 fn scenario(game: &Path, artifacts: &Path, mode: &str) -> Result<()> {
@@ -399,6 +497,7 @@ fn scenario(game: &Path, artifacts: &Path, mode: &str) -> Result<()> {
             | "metadata-update"
             | "active"
             | "deferred"
+            | "restart"
     ) {
         return Err("Unknown product extension verification mode".into());
     }
@@ -418,26 +517,100 @@ fn scenario(game: &Path, artifacts: &Path, mode: &str) -> Result<()> {
         "Normal product runtime SHA256 {:x}",
         Sha256::digest(fs::read(&agent)?)
     );
-    let options = InitArgsBuilder::new()
-        .version(JNIVersion::V8)
-        .option(format!(
-            "-Djava.class.path={}",
-            game.join("projectzomboid.jar").display()
-        ))
-        .option(format!(
-            "-Djava.library.path={}",
-            game.join("natives").display()
-        ))
-        .option(format!("-Duser.home={}", fixture.0.join("home").display()))
+    let exe = artifacts.join("luabuddy");
+    let math_path = artifacts.join("math.so");
+    let observer_path = artifacts.join("observer.so");
+    let marker_path = artifacts.join("marker.so");
+    let Manifests {
+        math: math_manifest,
+        observer: observer_manifest,
+        marker: marker_manifest,
+        deferred,
+    } = read_manifests(artifacts)?;
+    let mut marker_manifest = if mode == "deferred" {
+        deferred
+    } else {
+        marker_manifest
+    };
+    // A saved enable applies in the next JVM process, so every case except
+    // "restart" approves before its JVM starts.
+    if mode == "unapproved" {
+        let unapproved = fixture.0.join("config/extensions/marker-extension");
+        fs::create_dir_all(&unapproved)?;
+        fs::copy(&marker_path, unapproved.join("artifact.so"))?;
+    } else if mode != "restart" {
+        let enabled = matches!(
+            mode,
+            "active" | "mismatch" | "deferred" | "metadata-update" | "manifest-tamper"
+        );
+        approve(&exe, &fixture.0, &math_path, &math_manifest, enabled)?;
+        approve(
+            &exe,
+            &fixture.0,
+            &observer_path,
+            &observer_manifest,
+            enabled,
+        )?;
+        approve(&exe, &fixture.0, &marker_path, &marker_manifest, enabled)?;
+        if mode == "mismatch" {
+            let path = generation(&fixture.0, &marker_manifest)?.join("artifact.so");
+            let mut bytes = fs::read(&path)?;
+            bytes.extend_from_slice(b"unapproved edit");
+            fs::write(path, bytes)?;
+        }
+        if mode == "manifest-tamper" {
+            let path = generation(&fixture.0, &marker_manifest)?.join("manifest.json");
+            let mut edited = marker_manifest.clone();
+            edited.patches[0].priority = 19;
+            fs::write(path, serde_json::to_vec_pretty(&edited)?)?;
+        }
+        if mode == "metadata-update" {
+            let old_generation = generation(&fixture.0, &marker_manifest)?;
+            let old_manifest = fs::read(old_generation.join("manifest.json"))?;
+            let old_artifact = fs::read(old_generation.join("artifact.so"))?;
+            let old_digest = manifest_digest(&marker_manifest)?;
+            let mut replacement = marker_manifest.clone();
+            replacement.patches[0].target = observer_manifest.patches[0].target.clone();
+            replacement.patches[0].priority = 17;
+            approve(&exe, &fixture.0, &marker_path, &replacement, false)?;
+            let approval = fixture
+                .0
+                .join("config/extensions/marker-extension/approval.json");
+            let saved = fs::read(&approval)?;
+            let output = Command::new(&exe)
+                .args(["extension-enable", "--profiles-dir"])
+                .arg(fixture.0.join("config"))
+                .args([
+                    "--extension-id",
+                    "marker-extension",
+                    "--sha256",
+                    &marker_manifest.artifact_sha256,
+                    "--manifest-sha256",
+                    &old_digest,
+                    "--provenance",
+                    &marker_manifest.provenance,
+                    "--allow",
+                    "observe_methods",
+                    "--trust-native-code",
+                ])
+                .output()?;
+            if output.status.success() || fs::read(&approval)? != saved {
+                return Err("A changed manifest reused an old native approval".into());
+            }
+            if fs::read(old_generation.join("manifest.json"))? != old_manifest
+                || fs::read(old_generation.join("artifact.so"))? != old_artifact
+            {
+                return Err("Metadata update modified the prior immutable generation".into());
+            }
+            marker_manifest = replacement;
+        }
+    }
+    let options = jvm_options(game, &fixture.0.join("home"))?
         .option(format!(
             "-Dluabuddy.config={}",
             fixture.0.join("config").display()
         ))
         .option(format!("-agentpath:{}", agent.display()))
-        .option("-Dzomboid.steam=0")
-        .option("-Xcheck:jni")
-        .option("-Xverify:all")
-        .option("--enable-native-access=ALL-UNNAMED")
         .build()?;
     std::env::set_current_dir(game)?;
     let vm = JavaVM::new(options)?;
@@ -462,113 +635,11 @@ fn scenario(game: &Path, artifacts: &Path, mode: &str) -> Result<()> {
         {
             return Err("Host StringUtils baseline failed".into());
         }
-        let exe = artifacts.join("luabuddy");
-        let math_path = artifacts.join("math.so");
-        let observer_path = artifacts.join("observer.so");
-        let marker_path = artifacts.join("marker.so");
-        let math_manifest = manifest(
-            &mut env,
-            "math-guard",
-            &math_path,
-            ["java/lang/Math", "abs", "(I)I", "bootstrap"],
-            HookKind::Replace,
-            Privilege::ReplaceMethods,
-        )?;
-        let observer_manifest = manifest(
-            &mut env,
-            "string-observer",
-            &observer_path,
-            [
-                "zombie/util/StringUtils",
-                "isNullOrEmpty",
-                "(Ljava/lang/String;)Z",
-                "system",
-            ],
-            HookKind::Before,
-            Privilege::ObserveMethods,
-        )?;
-        let mut marker_manifest = manifest(
-            &mut env,
-            "marker-extension",
-            &marker_path,
-            if mode == "deferred" {
-                ["zombie/util/FrameDelay", "update", "()Z", "system"]
-            } else {
-                ["java/lang/Math", "abs", "(I)I", "bootstrap"]
-            },
-            HookKind::Before,
-            Privilege::ObserveMethods,
-        )?;
-        if mode == "unapproved" {
-            let unapproved = fixture.0.join("config/extensions/marker-extension");
-            fs::create_dir_all(&unapproved)?;
-            fs::copy(&marker_path, unapproved.join("artifact.so"))?;
-        } else {
-            let enabled = matches!(
-                mode,
-                "active" | "mismatch" | "deferred" | "metadata-update" | "manifest-tamper"
-            );
-            approve(&exe, &fixture.0, &math_path, &math_manifest, enabled)?;
-            approve(
-                &exe,
-                &fixture.0,
-                &observer_path,
-                &observer_manifest,
-                enabled,
-            )?;
-            approve(&exe, &fixture.0, &marker_path, &marker_manifest, enabled)?;
-            if mode == "mismatch" {
-                let path = generation(&fixture.0, &marker_manifest)?.join("artifact.so");
-                let mut bytes = fs::read(&path)?;
-                bytes.extend_from_slice(b"unapproved edit");
-                fs::write(path, bytes)?;
-            }
-            if mode == "manifest-tamper" {
-                let path = generation(&fixture.0, &marker_manifest)?.join("manifest.json");
-                let mut edited = marker_manifest.clone();
-                edited.patches[0].priority = 19;
-                fs::write(path, serde_json::to_vec_pretty(&edited)?)?;
-            }
-            if mode == "metadata-update" {
-                let old_generation = generation(&fixture.0, &marker_manifest)?;
-                let old_manifest = fs::read(old_generation.join("manifest.json"))?;
-                let old_artifact = fs::read(old_generation.join("artifact.so"))?;
-                let old_digest = manifest_digest(&marker_manifest)?;
-                let mut replacement = marker_manifest.clone();
-                replacement.patches[0].target = observer_manifest.patches[0].target.clone();
-                replacement.patches[0].priority = 17;
-                approve(&exe, &fixture.0, &marker_path, &replacement, false)?;
-                let approval = fixture
-                    .0
-                    .join("config/extensions/marker-extension/approval.json");
-                let saved = fs::read(&approval)?;
-                let output = Command::new(&exe)
-                    .args(["extension-enable", "--profiles-dir"])
-                    .arg(fixture.0.join("config"))
-                    .args([
-                        "--extension-id",
-                        "marker-extension",
-                        "--sha256",
-                        &marker_manifest.artifact_sha256,
-                        "--manifest-sha256",
-                        &old_digest,
-                        "--provenance",
-                        &marker_manifest.provenance,
-                        "--allow",
-                        "observe_methods",
-                        "--trust-native-code",
-                    ])
-                    .output()?;
-                if output.status.success() || fs::read(&approval)? != saved {
-                    return Err("A changed manifest reused an old native approval".into());
-                }
-                if fs::read(old_generation.join("manifest.json"))? != old_manifest
-                    || fs::read(old_generation.join("artifact.so"))? != old_artifact
-                {
-                    return Err("Metadata update modified the prior immutable generation".into());
-                }
-                marker_manifest = replacement;
-            }
+        if mode == "restart" {
+            // Approved after this JVM started, before LuaBuddy initializes.
+            approve(&exe, &fixture.0, &math_path, &math_manifest, true)?;
+            approve(&exe, &fixture.0, &observer_path, &observer_manifest, true)?;
+            approve(&exe, &fixture.0, &marker_path, &marker_manifest, true)?;
         }
         let state = startup(&mut env)?;
         let patches = rawget(&mut env, &state, "patches")?;
@@ -729,6 +800,43 @@ fn scenario(game: &Path, artifacts: &Path, mode: &str) -> Result<()> {
                     return Err("Retried extension lacks an actual installed receipt".into());
                 }
             }
+            "restart" => {
+                if actual != i32::MIN || installed != 0 || marker.exists() || rejected != 3 {
+                    return Err(format!("Extensions approved after JVM start were not held for a restart: abs={actual} installed={installed} rejected={rejected} marker={}", marker.exists()).into());
+                }
+                for index in 1..=count {
+                    let entry = env
+                        .call_method(
+                            &entries,
+                            "rawget",
+                            "(I)Ljava/lang/Object;",
+                            &[JValue::Int(index)],
+                        )?
+                        .l()?;
+                    let error = JString::from(rawget(&mut env, &entry, "error")?);
+                    if error.is_null()
+                        || !env
+                            .get_string(&error)?
+                            .to_string_lossy()
+                            .starts_with("Restart the game to activate approved native extensions")
+                    {
+                        return Err("A held extension does not say a restart activates it".into());
+                    }
+                }
+                if retry_succeeds(&mut env, &state)? {
+                    return Err(
+                        "Explicit retry claimed success without native patch support".into(),
+                    );
+                }
+                let unchanged = env
+                    .call_static_method("java/lang/Math", "abs", "(I)I", &[JValue::Int(i32::MIN)])?
+                    .i()?;
+                if unchanged != i32::MIN || marker.exists() {
+                    return Err(
+                        "Explicit retry loaded native code without native patch support".into(),
+                    );
+                }
+            }
             _ => return Err("Unsupported proof mode".into()),
         }
         println!(
@@ -745,6 +853,9 @@ fn scenario(game: &Path, artifacts: &Path, mode: &str) -> Result<()> {
 
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.len() == 3 && args[2] == "manifests" {
+        return write_manifests(&PathBuf::from(&args[0]), &PathBuf::from(&args[1]));
+    }
     if args.len() == 3 {
         return scenario(
             &PathBuf::from(&args[0]),
@@ -791,6 +902,7 @@ fn main() -> Result<()> {
         fs::copy(repo.join(source), artifacts.0.join(name))?;
     }
     for mode in [
+        "manifests",
         "disabled",
         "unapproved",
         "mismatch",
@@ -798,6 +910,7 @@ fn main() -> Result<()> {
         "metadata-update",
         "active",
         "deferred",
+        "restart",
     ] {
         let mut child = Command::new(&exe)
             .arg(&game)

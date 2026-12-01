@@ -55,13 +55,40 @@ fn manager() -> &'static Mutex<Manager> {
 }
 
 fn root(context: &mut Context<'_, '_>) -> Result<PathBuf> {
-    if let Some(root) = game::property(context, property::EXTENSIONS)? {
-        return Ok(PathBuf::from(root));
-    }
-    Ok(PathBuf::from(
-        game::property(context, property::CONFIG)?.ok_or("Missing LuaBuddy profile directory")?,
+    store_root(
+        game::property(context, property::EXTENSIONS)?,
+        game::property(context, property::CONFIG)?,
     )
-    .join(STORE_DIRECTORY))
+    .ok_or_else(|| "Missing LuaBuddy profile directory".into())
+}
+
+/// The store an explicit `luabuddy.extensions`, or else `luabuddy.config`, selects.
+pub(crate) fn store_root(extensions: Option<String>, config: Option<String>) -> Option<PathBuf> {
+    extensions
+        .map(PathBuf::from)
+        .or_else(|| config.map(|config| PathBuf::from(config).join(STORE_DIRECTORY)))
+}
+
+/// Whether the store holds an extension whose approval enables it. Read while
+/// the JVM starts: an enable saved later applies in the next JVM process.
+pub(crate) fn approved_at_launch(root: &Path) -> bool {
+    if plain(root).is_err() {
+        return false;
+    }
+    let Ok(directories) = fs::read_dir(root) else {
+        return false;
+    };
+    directories
+        .flatten()
+        .filter(|entry| entry.file_name() != RESERVED_DIRECTORY)
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .take(256)
+        .any(|entry| {
+            bytes(&entry.path().join(APPROVAL_FILE))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<ApprovalRecordV1>(&bytes).ok())
+                .is_some_and(|record| record.consent.install && record.consent.enable)
+        })
 }
 
 fn plain(path: &Path) -> Result<()> {
@@ -176,6 +203,9 @@ fn install_pending(
         .pending
         .as_ref()
         .ok_or("No approved native generation is pending")?;
+    if let Some(reason) = crate::patcher::unavailable() {
+        return Err(reason.into());
+    }
     let capabilities = engine.capabilities();
     for patch in &pending.manifest.patches {
         if !capabilities.hooks.contains(&patch.kind) {
@@ -392,6 +422,10 @@ pub fn retry(context: &mut Context<'_, '_>) -> Result<()> {
     restore(state)?;
     if incomplete == 0 {
         Ok(())
+    } else if let Some(reason) = crate::patcher::unavailable() {
+        Err(format!(
+            "{incomplete} approved native extensions are not active. {reason}."
+        ))
     } else {
         Err(format!(
             "{incomplete} approved native extensions remain rejected or unprepared. Inspect patch diagnostics before retrying."
@@ -443,9 +477,9 @@ pub fn diagnostics() -> Json {
     let runtime_hooks = json!([
         {"id":"luabuddy.callable-bridge","owner":"LuaBuddy","state":status(crate::bridge::ready()),"mechanism":"native declaration and RegisterNatives","disable":"restart required","target":{"class":callables::CLASS,"method":callables::METHOD_NAME,"descriptor":callables::DESCRIPTOR,"loader":"system","originalCode":callables::ORIGINAL_CODE.iter().map(|byte| format!("{byte:02x}")).collect::<String>()}},
         {"id":"luabuddy.lifecycle","owner":"LuaBuddy","state":status(crate::events::installed()),"mechanism":"native bridge around unchanged original dispatcher","disable":"restart required","targets":targets("zombie/Lua/Event")},
-        {"id":"luabuddy.workshop-download-observer","owner":"LuaBuddy","state":status(crate::download_events::installed()),"mechanism":"entry breakpoints","targets":targets("zombie/core/znet/SteamWorkshop")}
+        {"id":"luabuddy.workshop-download-observer","owner":"LuaBuddy","state":status(crate::download_events::installed()),"mechanism":"native bridge around unchanged original callbacks","disable":"restart required","targets":targets(crate::download_events::CLASS)}
     ]);
-    json!({"schemaVersion":1,"store":state.root,"storeError":state.store_error,"capabilities":state.engine.capabilities(),"runtimeHooks":runtime_hooks,"extensions":entries,"patches":patches,"callbackFailures":state.engine.callback_failures().unwrap_or_else(|error| vec![("diagnostics".into(),error.to_string())]),"settingsApply":"next JVM process"})
+    json!({"schemaVersion":1,"store":state.root,"storeError":state.store_error,"capabilities":state.engine.capabilities(),"nativePatchSupport":match crate::patcher::breakpoints() {crate::patcher::Breakpoints::Held => "reserved at launch", crate::patcher::Breakpoints::NotRequested => "not reserved: no extension was approved at launch", crate::patcher::Breakpoints::Unavailable => "held by another agent"},"runtimeHooks":runtime_hooks,"extensions":entries,"patches":patches,"callbackFailures":state.engine.callback_failures().unwrap_or_else(|error| vec![("diagnostics".into(),error.to_string())]),"settingsApply":"next JVM process"})
 }
 
 pub fn publish(context: &mut Context<'_, '_>, state: &Value) -> Result<()> {

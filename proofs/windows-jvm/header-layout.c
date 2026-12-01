@@ -21,7 +21,6 @@ EVENT(Breakpoint, 12);
 SLOT(SetEventNotificationMode, 2);
 SLOT(GetLocalObject, 21);
 SLOT(GetLocalInt, 22);
-SLOT(GetLocalLong, 23);
 SLOT(SetLocalInt, 27);
 SLOT(SetBreakpoint, 38);
 SLOT(ClearBreakpoint, 39);
@@ -35,6 +34,7 @@ SLOT(GetMethodModifiers, 66);
 SLOT(GetBytecodes, 75);
 SLOT(ForceEarlyReturnInt, 82);
 SLOT(SetEventCallbacks, 122);
+SLOT(GetSystemProperty, 131);
 SLOT(AddCapabilities, 142);
 
 int main(void) {
