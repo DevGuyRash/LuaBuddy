@@ -250,6 +250,10 @@ pub fn event(env: &mut JNIEnv<'_>, name: &str, enter: bool) -> Result<()> {
         crate::prefetch::start(&mut context);
         return Ok(());
     }
+    if name == "OnMainMenuEnter" {
+        // Whichever way the game came back to its menu, compilations end here.
+        crate::compile::clear();
+    }
     let mut initialized_start = false;
     if game::server(&mut context)? {
         return Ok(());

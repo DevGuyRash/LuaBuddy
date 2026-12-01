@@ -291,7 +291,8 @@ impl Run<'_> {
                     .is_none_or(|target| profile.profile.id == *target)
             })
             .collect::<Vec<_>>();
-        let direct = crate::compile::available(context.env);
+        let direct =
+            crate::compile::available(context.env) && game::translation_classes(context.env);
         let vm = context.env.get_java_vm().ok().filter(|_| direct);
         let mut candidates = Vec::new();
         for (profile, files) in wanted.iter().zip(read_files(&wanted, &inputs, vm.as_ref())) {
@@ -573,7 +574,9 @@ impl Run<'_> {
         let timings = BTreeMap::from([
             ("assess".to_owned(), ms(files.assessed)),
             ("scan".to_owned(), ms(files.scanned)),
-            ("compile".to_owned(), ms(compiling.elapsed() + worked)),
+            // The game's thread waited this long; workers spent `compileOffThread`.
+            ("compile".to_owned(), ms(compiling.elapsed())),
+            ("compileOffThread".to_owned(), ms(worked)),
         ]);
         let cpu = cpu
             .zip(observe::thread_cpu(context))
@@ -1510,7 +1513,8 @@ pub fn precompile(
     std::thread::scope(|scope| {
         for _ in 0..threads.clamp(1, texts.len().max(1)) {
             scope.spawn(|| {
-                let Ok(mut env) = vm.attach_current_thread() else {
+                // A daemon never holds up the game's exit.
+                let Ok(mut env) = vm.attach_current_thread_as_daemon() else {
                     return;
                 };
                 // A return to the menu releases everything; stop compiling then.
@@ -1526,8 +1530,11 @@ pub fn precompile(
             });
         }
     });
-    // Whatever this selection no longer reads is released.
-    crate::compile::retain(&keys, since);
+    // Whatever this selection no longer reads is released, on an attached
+    // thread so that deleting the references needs no attachment each.
+    if vm.attach_current_thread_as_daemon().is_ok() {
+        crate::compile::retain(&keys, since);
+    }
     let compiled = compiled.into_inner();
     AheadOfTime {
         compiled,

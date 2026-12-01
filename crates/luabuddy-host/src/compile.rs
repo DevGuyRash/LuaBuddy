@@ -147,16 +147,26 @@ pub fn generation() -> u64 {
 /// since edited are released, unless everything was released since `since`.
 pub fn retain(keys: &std::collections::HashSet<Key>, since: u64) {
     let mut slots = compiled();
-    if generation() == since {
-        slots.retain(|key, slot| matches!(slot, Slot::Compiling) || keys.contains(key));
+    if generation() != since {
+        return;
     }
+    let released = slots
+        .extract_if(|key, slot| matches!(slot, Slot::Ready(_)) && !keys.contains(key))
+        .collect::<Vec<_>>();
+    // Deleting the references can wait for the lock to be free.
+    drop(slots);
+    drop(released);
 }
 
 /// Releases every kept prototype; compilations under way keep nothing.
 pub fn clear() {
     let mut slots = compiled();
     GENERATION.fetch_add(1, Ordering::AcqRel);
-    slots.retain(|_, slot| matches!(slot, Slot::Compiling));
+    let released = slots
+        .extract_if(|_, slot| matches!(slot, Slot::Ready(_)))
+        .collect::<Vec<_>>();
+    drop(slots);
+    drop(released);
 }
 
 /// One file's compilation, reused or made now.

@@ -81,6 +81,14 @@ pub fn start(context: &mut Context<'_, '_>) {
     let spawned = std::thread::Builder::new()
         .name("LuaBuddy prefetch".into())
         .spawn(move || {
+            // Whatever happens below, a later world may read ahead again.
+            struct Done;
+            impl Drop for Done {
+                fn drop(&mut self) {
+                    RUNNING.store(false, Ordering::Relaxed);
+                }
+            }
+            let _done = Done;
             read_all(&roots);
             if let Some((vm, mods, active, templates)) = compile {
                 let started = Instant::now();
@@ -102,7 +110,6 @@ pub fn start(context: &mut Context<'_, '_>) {
                 }))
                 .write();
             }
-            RUNNING.store(false, Ordering::Relaxed);
         });
     if let Err(error) = spawned {
         RUNNING.store(false, Ordering::Relaxed);

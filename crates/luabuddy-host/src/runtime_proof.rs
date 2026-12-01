@@ -1370,6 +1370,16 @@ fn compiled_ahead(env: &mut JNIEnv<'_>, fixture: &Fixture) -> Result<()> {
         return Err("Sources compiled ahead were bound while the game's event rewriting was on".into());
     }
     println!("PASS while the game's event rewriting is on, sources compile on the game's thread");
+    // Entering the menu releases them too, whatever the client flag still says.
+    let mut context = fresh(env)?;
+    lua(&mut context, "Events.OnMainMenuEnter.Add(function() end)")?;
+    trigger(&mut context, "OnMainMenuEnter")?;
+    let mut context = fresh(env)?;
+    trigger(&mut context, "OnGameStart")?;
+    lua(&mut context, "assert(aheadValue == 2 and mendedTip == 'patched')")?;
+    if reused(fixture, "Ahead")? != 0 || reused(fixture, "Mended")? != 0 {
+        return Err("Compilations outlived the menu's entry".into());
+    }
     // Returning to the menu releases them.
     set_client(env, false)?;
     let mut context = fresh(env)?;

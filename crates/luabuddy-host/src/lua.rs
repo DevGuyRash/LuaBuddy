@@ -651,34 +651,20 @@ impl<'a, 'vm> Context<'a, 'vm> {
         self.call(&function, args)
     }
 
+    /// Compiles and binds the text exactly as the game's `loadstring` does. The
+    /// loader's own path is `compile::chunk`; this one serves when that is
+    /// unavailable or the game's event rewriting is on.
     pub fn compile(&mut self, text: &str, filename: &str) -> Result<Value> {
         let environment = self.environment.clone();
         self.jni(|env| {
-            // Kahlua reads one character at a time. Buffer the same default-charset
-            // decoder loadstring uses over the source's UTF-8 bytes.
-            let bytes = env.byte_array_from_slice(text.as_bytes())?;
-            let stream = env.new_object(
-                "java/io/ByteArrayInputStream",
-                "([B)V",
-                &[JValue::Object(&bytes)],
-            )?;
-            let decoder = env.new_object(
-                "java/io/InputStreamReader",
-                "(Ljava/io/InputStream;)V",
-                &[JValue::Object(&stream)],
-            )?;
-            let reader = env.new_object(
-                "java/io/BufferedReader",
-                "(Ljava/io/Reader;)V",
-                &[JValue::Object(&decoder)],
-            )?;
+            let source = env.new_string(text)?;
             let filename = env.new_string(filename)?;
             let closure = env
                 .call_static_method(
                     "se/krka/kahlua/luaj/compiler/LuaCompiler",
-                    "loadis",
-                    "(Ljava/io/Reader;Ljava/lang/String;Lse/krka/kahlua/vm/KahluaTable;)Lse/krka/kahlua/vm/LuaClosure;",
-                    &[JValue::Object(&reader), JValue::Object(&filename), JValue::Object(environment.object())],
+                    "loadstring",
+                    "(Ljava/lang/String;Ljava/lang/String;Lse/krka/kahlua/vm/KahluaTable;)Lse/krka/kahlua/vm/LuaClosure;",
+                    &[JValue::Object(&source), JValue::Object(&filename), JValue::Object(environment.object())],
                 )?
                 .l()?;
             let prototype = env
