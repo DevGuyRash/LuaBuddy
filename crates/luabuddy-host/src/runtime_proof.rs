@@ -1354,20 +1354,36 @@ fn compiled_ahead(env: &mut JNIEnv<'_>, fixture: &Fixture) -> Result<()> {
         return Err("A reconnect did not reuse the earlier compilations".into());
     }
     // While the game's event rewriting is on, as it stays after one of the game's
-    // own reloads fails to compile, nothing compiled ahead is bound.
-    set_rewriting(env, true)?;
-    let rewriting = (|| {
-        let mut context = fresh(env)?;
-        trigger(&mut context, "OnGameStart")?;
-        lua(
-            &mut context,
-            "assert(LuaBuddy.mods.Ahead == 'loaded' and aheadValue == 2 and mendedTip == 'patched' and mendedBroken == 'published')",
-        )?;
-        Ok::<_, String>((reused(fixture, "Ahead")?, reused(fixture, "Mended")?))
-    })();
-    set_rewriting(env, false)?;
-    if rewriting? != (0, 0) {
-        return Err("Sources compiled ahead were bound while the game's event rewriting was on".into());
+    // own reloads fails to compile, nothing compiled off the game's thread is
+    // bound. A mod added at run time shows which path compiled it.
+    let off_thread = |id: &str| -> Result<f64> {
+        journal(fixture, "mod.prepared")?
+            .iter()
+            .rev()
+            .find(|entry| entry["mod"] == id)
+            .and_then(|entry| entry["data"]["timingsMs"]["compileOffThread"].as_f64())
+            .ok_or_else(|| format!("No compile timing for {id}"))
+    };
+    fixture.module("Sooner", "client/Sooner/Value.lua", "soonerValue = 1")?;
+    fixture.profile("Sooner", "")?;
+    let (ok, reason) = refresh(&mut context)?;
+    if !ok || off_thread("Sooner")? <= 0.0 {
+        return Err(format!("A mod added at run time was not compiled off the game's thread: {reason}"));
+    }
+    fixture.module("Later", "client/Later/Value.lua", "laterValue = 1")?;
+    fixture.profile("Later", "")?;
+    set_rewriting(context.env, true)?;
+    let added = refresh(&mut context);
+    set_rewriting(context.env, false)?;
+    let (ok, reason) = added?;
+    lua(
+        &mut context,
+        "assert(LuaBuddy.mods.Later == 'loaded', LuaBuddy.mods.Later); assert(laterValue == 1)",
+    )?;
+    if !ok || off_thread("Later")? != 0.0 {
+        return Err(format!(
+            "A source compiled off the game's thread was bound while the game's event rewriting was on: {reason}"
+        ));
     }
     println!("PASS while the game's event rewriting is on, sources compile on the game's thread");
     // Entering the menu releases them too, whatever the client flag still says.
