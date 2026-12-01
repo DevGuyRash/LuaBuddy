@@ -85,7 +85,7 @@ luabuddy deselect --mod Example --once
 1. Select the mod. **What went wrong** gives the reason, with the file and line for a script error. **Copy > The full error** copies it with its Lua and Java traces.
 2. Open **Activity**. Each action is one row with its outcome; search to see every step, such as what was decided, how long each part took, which callbacks and globals a mod added, and the player's state at the time.
 3. Use **Tools > Open the log folder** for `journal.jsonl`, the full record across game sessions, and `diagnostics.json`, the state the last operation left.
-4. **Tools > Native extensions** appears when you have approved extensions. **Retry waiting patches** retries code you already approved; it approves nothing new.
+4. **Tools > Native extensions** appears when you have approved extensions. **Retry waiting patches** retries code you already approved; it approves nothing new. An extension you enable while the game runs activates when you next start the game.
 
 ```sh
 luabuddy diagnostics --cache-dir /path/to/game-cache

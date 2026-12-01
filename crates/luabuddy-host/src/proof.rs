@@ -215,7 +215,9 @@ fn run_jni(env: &mut JNIEnv<'_>, jvmti: &Jvmti) -> Result<(), Box<dyn std::error
         event_proof(env, jvmti, &table, &thread)?;
     }
     ui_proof(env)?;
-    download_notification_proof(env, jvmti)?;
+    if NATIVE.load(Ordering::SeqCst) {
+        download_notification_proof(env, jvmti)?;
+    }
     let core = env
         .call_static_method(
             "zombie/core/Core",
@@ -237,15 +239,29 @@ fn download_notification_proof(
     env: &mut JNIEnv<'_>,
     jvmti: &Jvmti,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    use crate::download_events::{CLASS, TARGETS, prepare, verify};
     use crate::steam::{ItemId, observed_download_result};
     use std::time::{Duration, Instant};
-    crate::download_events::prepare(env, jvmti)?;
+    prepare(env)?;
+    let class = env.find_class(CLASS)?;
+    for target in &TARGETS {
+        let entry = env.get_method_id(&class, target.name, target.descriptor)?;
+        if jvmti.method_modifiers(entry.into_raw())? & 0x0100 == 0 {
+            return Err(format!("Workshop callback {} is not bridged", target.name).into());
+        }
+        let original = env.get_method_id(
+            &class,
+            target
+                .original
+                .ok_or("Workshop callback has no retained body")?,
+            target.descriptor,
+        )?;
+        // The JVM's view of the retained body matches the classfile digest
+        // that was checked when the class loaded.
+        verify(target, &jvmti.bytecodes(original.into_raw())?)?;
+    }
     let workshop = env
-        .get_static_field(
-            "zombie/core/znet/SteamWorkshop",
-            "instance",
-            "Lzombie/core/znet/SteamWorkshop;",
-        )?
+        .get_static_field(CLASS, "instance", "Lzombie/core/znet/SteamWorkshop;")?
         .l()?;
     let item = ItemId::new(4_312_345_678)?;
     let started = Instant::now();
@@ -273,8 +289,45 @@ fn download_notification_proof(
     if observed_download_result(item, Instant::now() + Duration::from_secs(1))?.is_some() {
         return Err("A notification predating a new request was accepted".into());
     }
+    // The game's own body runs after the observation: a listener that is not
+    // an ISteamWorkshopCallback fails its cast, and that exception reaches
+    // the caller unchanged.
+    let callbacks = env
+        .get_field(&workshop, "callbacks", "Ljava/util/ArrayList;")?
+        .l()?;
+    let stranger = env.new_object("java/lang/Object", "()V", &[])?;
+    env.call_method(
+        &callbacks,
+        "add",
+        "(Ljava/lang/Object;)Z",
+        &[JValue::Object(&stranger)],
+    )?;
+    let thrown = ItemId::new(4_312_345_680)?;
+    let outcome = env.call_method(
+        &workshop,
+        "onItemNotDownloaded",
+        "(JI)V",
+        &[JValue::Long(thrown.get() as i64), JValue::Int(9)],
+    );
+    let exception = env.exception_occurred()?;
+    env.exception_clear()?;
+    env.call_method(
+        &callbacks,
+        "remove",
+        "(Ljava/lang/Object;)Z",
+        &[JValue::Object(&stranger)],
+    )?;
+    if outcome.is_ok()
+        || exception.is_null()
+        || !env.is_instance_of(&exception, "java/lang/ClassCastException")?
+    {
+        return Err("The original Workshop callback body did not run or lost its exception".into());
+    }
+    if observed_download_result(thrown, started)? != Some(9) {
+        return Err("The observation did not precede the original Workshop callback".into());
+    }
     eprintln!(
-        "[LuaBuddy native proof] PASS actual Workshop completion callbacks, wide item identity, failure code, stale notification rejection; no account API called"
+        "[LuaBuddy native proof] PASS actual Workshop completion callbacks through the native bridge, retained original bodies and exceptions, wide item identity, failure code, stale notification rejection; no account API called"
     );
     Ok(())
 }
@@ -667,10 +720,6 @@ unsafe extern "system" fn breakpoint(
     _location: i64,
 ) {
     let outcome = std::panic::catch_unwind(|| -> Result<(), String> {
-        // SAFETY: The current breakpoint supplies the active environment and suspended long/int argument slots.
-        if unsafe { crate::download_events::dispatch(raw, thread, _method) }? {
-            return Ok(());
-        }
         // SAFETY: All handles come from the JVM's current breakpoint callback.
         unsafe { crate::callables::dispatch(raw, jni, thread, _method) }?;
         Ok(())

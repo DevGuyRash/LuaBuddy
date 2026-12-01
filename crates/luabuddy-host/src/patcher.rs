@@ -9,7 +9,7 @@ use luabuddy_patcher::{
     bytecode_sha256,
 };
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,6 +46,43 @@ struct Active {
 static ACTIVE: OnceLock<Mutex<Active>> = OnceLock::new();
 static NEXT: AtomicU64 = AtomicU64::new(1);
 static ENVIRONMENT: AtomicUsize = AtomicUsize::new(0);
+static BREAKPOINTS: AtomicU8 = AtomicU8::new(Breakpoints::NotRequested as u8);
+
+/// Whether this JVM process holds the breakpoint support native patches use.
+/// It can only be requested while the JVM starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Breakpoints {
+    /// No approved extension existed when the JVM started.
+    NotRequested,
+    Held,
+    /// Requested, but another agent holds them.
+    Unavailable,
+}
+
+pub(crate) fn set_breakpoints(state: Breakpoints) {
+    BREAKPOINTS.store(state as u8, Ordering::Release);
+}
+
+pub(crate) fn breakpoints() -> Breakpoints {
+    match BREAKPOINTS.load(Ordering::Acquire) {
+        1 => Breakpoints::Held,
+        2 => Breakpoints::Unavailable,
+        _ => Breakpoints::NotRequested,
+    }
+}
+
+/// Why native patches cannot install in this process, if they cannot.
+pub(crate) fn unavailable() -> Option<&'static str> {
+    match breakpoints() {
+        Breakpoints::Held => None,
+        Breakpoints::NotRequested => Some(
+            "Restart the game to activate approved native extensions: this game process started before any was approved, so it runs without native patch support",
+        ),
+        Breakpoints::Unavailable => Some(
+            "Native extensions cannot activate in this game process: another JVM agent holds its breakpoints",
+        ),
+    }
+}
 
 fn active() -> &'static Mutex<Active> {
     ACTIVE.get_or_init(|| Mutex::new(Active::default()))
@@ -354,6 +391,9 @@ impl PatchBackend for Backend<'_, '_> {
     }
 
     fn install(&mut self, patch: &PatchSpec) -> Result<InstallReceipt> {
+        if let Some(reason) = unavailable() {
+            return Err(Error::Unsupported(reason.into()));
+        }
         let method = self.resolve(&patch.target)?;
         if method.target != patch.target {
             return Err(Error::StaleTarget(patch.id.clone()));
@@ -461,11 +501,15 @@ impl PatchBackend for Backend<'_, '_> {
 
 fn capabilities() -> Capabilities {
     Capabilities {
-        hooks: BTreeSet::from([
-            HookKind::Before,
-            HookKind::Replace,
-            HookKind::ModifyArguments,
-        ]),
+        hooks: if unavailable().is_none() {
+            BTreeSet::from([
+                HookKind::Before,
+                HookKind::Replace,
+                HookKind::ModifyArguments,
+            ])
+        } else {
+            BTreeSet::new()
+        },
         reversible: true,
     }
 }
@@ -655,6 +699,7 @@ pub(crate) unsafe fn start(vm: *mut RawVm) -> std::result::Result<(), String> {
     // SAFETY: Agent_OnLoad supplied the live VM pointer.
     let jvmti = unsafe { Jvmti::from_vm(vm) }?;
     jvmti.enable_proof_capabilities()?;
+    set_breakpoints(Breakpoints::Held);
     initialize(&jvmti)?;
     jvmti.set_callbacks(proof_init, proof_breakpoint)
 }

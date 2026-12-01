@@ -76,3 +76,18 @@ A later portable-test configuration correction produced release runtime `1d44f59
 ## November 13 event-dispatch optimization
 
 The native lifecycle bridge in `0.1.0-rc.3` removes the per-event JVMTI local-frame reads. A separate [headless event-dispatch comparison](event-dispatch.md) records five alternating release pairs, verified callback counts, and full-fixture JFR attribution. Those measurements cover the changed event path. The incomplete graphical workload and the full-game performance budget retain their earlier status.
+
+## December 1 breakpoint-capability result
+
+Holding JVMTI breakpoint support (`can_generate_breakpoint_events`, `can_access_local_variables`, and `can_force_early_return`) made HotSpot run the whole game measurably slower, even with no breakpoint set. Earlier variant builds isolated this: an agent without those capabilities cost the same as no agent, either half of the request alone restored the cost, and relinquishing them after startup did not help. The product therefore requests them at `Agent_OnLoad` only when an enabled native-extension approval exists, and the Workshop download observer moved from entry breakpoints to the native bridge.
+
+Fifteen disposable 42.22.2 clients ran in five interleaved rounds that rotated the arm order: no agent, release runtime `42875308d083fe72c1aaf290d2bd55046280443fb986955d1efa2fbb74e02b35` from `df4d529`, and release runtime `c2b794195155bc54048b2b8188266adf241be988f0404f78b2b6b9b0ed627f72` with this change. Each client had a private Xvfb display at 1280×800, cache, home, and configuration, a copy of the template catalog, no selected profiles, `-nosteam -nosound -novoip`, `-XX:ActiveProcessorCount=4`, `LP_NUM_THREADS=4`, and the launcher's JVM options. Both LuaBuddy arms started the agent and a session; none reported Workshop downloads unavailable. The menu boundary is the game's own `STATE: exit zombie.gameStates.TermsOfServiceState` line. CPU is the client's `/proc` user plus system time. The loading pool is the summed CPU of the game's `pool-1-thread-*` threads at that boundary. Host load averaged 6 to 9 on 24 CPUs.
+
+| Metric (median of 5, range) | No agent | `df4d529` | This change |
+| --- | --- | --- | --- |
+| CPU to main menu, CPU-s | 54.56 (54.02 to 57.24) | 63.10 (61.15 to 63.83) | 55.20 (54.12 to 56.40) |
+| Loading pool CPU to menu, CPU-s | 6.18 (6.10 to 6.38) | 11.63 (11.38 to 12.12) | 6.09 (6.04 to 6.16) |
+| CPU in first 60 s at menu, CPU-s | 165.52 (164.25 to 166.09) | 166.56 (165.69 to 168.58) | 165.12 (164.57 to 165.67) |
+| Wall time to menu, s | 19.68 (19.57 to 21.21) | 20.59 (19.88 to 21.11) | 19.98 (19.87 to 20.71) |
+
+The startup ranges of `df4d529` and this change do not overlap; this change falls within the no-agent range. The menu-idle difference is about one CPU-second per minute and smaller than the run spread. Software rendering dominates menu CPU in this setup. These clients did not measure world loading, gameplay, a hardware GPU, Windows, or the reported mini PC's power behavior.

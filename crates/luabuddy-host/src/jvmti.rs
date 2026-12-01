@@ -234,6 +234,36 @@ impl Jvmti {
         Ok(result)
     }
 
+    /// A JVM system property, including `-D` launch options, readable from
+    /// Agent_OnLoad onward.
+    pub(crate) fn system_property(&self, key: &str) -> Result<Option<String>, String> {
+        let key = std::ffi::CString::new(key).map_err(|_| "property name contains NUL")?;
+        let mut value = std::ptr::null_mut::<c_char>();
+        // SAFETY: JVMTI slot 131 is GetSystemProperty.
+        let call: unsafe extern "system" fn(RawEnv, *const c_char, *mut *mut c_char) -> i32 =
+            unsafe { std::mem::transmute(self.entry(131)) };
+        // SAFETY: The key is NUL-terminated and JVMTI initializes value on success.
+        let status = unsafe { call(self.0, key.as_ptr(), &mut value) };
+        // JVMTI_ERROR_NOT_AVAILABLE: the property is unset.
+        if status == 98 {
+            return Ok(None);
+        }
+        check(status, "GetSystemProperty")?;
+        if value.is_null() {
+            return Ok(None);
+        }
+        // SAFETY: Successful GetSystemProperty returns a NUL-terminated
+        // allocation owned by this environment. HotSpot copies the launch
+        // option's platform bytes, so anything but UTF-8 is reported as such.
+        let result = unsafe { std::ffi::CStr::from_ptr(value) }
+            .to_str()
+            .map(str::to_owned);
+        self.deallocate(value.cast())?;
+        result
+            .map(Some)
+            .map_err(|_| format!("{} is not UTF-8", key.to_string_lossy()))
+    }
+
     pub(crate) fn local_object(&self, thread: jobject, slot: i32) -> Result<jobject, String> {
         let mut value = std::ptr::null_mut();
         // SAFETY: JVMTI slot 21 is GetLocalObject.
@@ -256,19 +286,6 @@ impl Jvmti {
         check(
             unsafe { call(self.0, thread, 0, slot, &mut value) },
             "GetLocalInt",
-        )?;
-        Ok(value)
-    }
-
-    pub(crate) fn local_long(&self, thread: jobject, slot: i32) -> Result<i64, String> {
-        let mut value = 0;
-        // SAFETY: JVMTI 1.2 slot 23 is GetLocalLong with a writable jlong output.
-        let call: unsafe extern "system" fn(RawEnv, jobject, i32, i32, *mut i64) -> i32 =
-            unsafe { std::mem::transmute(self.entry(23)) };
-        // SAFETY: The caller supplies the current suspended breakpoint thread and a verified long argument slot.
-        check(
-            unsafe { call(self.0, thread, 0, slot, &mut value) },
-            "GetLocalLong",
         )?;
         Ok(value)
     }

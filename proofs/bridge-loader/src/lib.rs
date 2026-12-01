@@ -7,12 +7,29 @@ mod bridge;
 mod callables;
 #[path = "../../../crates/luabuddy-host/src/classfile.rs"]
 mod classfile;
+#[path = "../../../crates/luabuddy-host/src/download_events.rs"]
+mod download_events;
 #[path = "../../../crates/luabuddy-host/src/events.rs"]
 mod events;
 #[path = "../../../crates/luabuddy-host/src/jvmti.rs"]
 mod jvmti;
 #[path = "../../../crates/luabuddy-host/src/layout.rs"]
 mod layout;
+
+/// Stands in for the Workshop client: this proof checks class notifications,
+/// not download bookkeeping.
+mod steam {
+    pub struct ItemId;
+    impl ItemId {
+        pub fn new(_item: u64) -> Result<Self, String> {
+            Ok(Self)
+        }
+    }
+    pub fn record_download_result(_item: ItemId, _result: i32) -> Result<(), String> {
+        Ok(())
+    }
+    pub fn download_observer_ready() {}
+}
 
 use jni::JNIEnv;
 use jni::objects::{GlobalRef, JClass, JObject, JString, JValue};
@@ -196,6 +213,44 @@ fn run(env: &mut JNIEnv<'_>, jvmti: &jvmti::Jvmti) -> Result<(), Box<dyn std::er
         return Err("The supported event dispatcher was not registered as native".into());
     }
     events::verify(&jvmti.bytecodes(original.into_raw())?)?;
+    // Another loader's earlier copy, loaded while the hook waits for the
+    // system SteamWorkshop, neither changes nor settles the target.
+    let hooked = LOADS.get();
+    let workshop_name = env.new_string("zombie.core.znet.SteamWorkshop")?;
+    let foreign = env
+        .call_static_method(
+            "java/lang/Class",
+            "forName",
+            "(Ljava/lang/String;ZLjava/lang/ClassLoader;)Ljava/lang/Class;",
+            &[
+                JValue::Object(&workshop_name),
+                JValue::Bool(0),
+                JValue::Object(SECOND.get().ok_or("Missing second loader")?.as_obj()),
+            ],
+        )?
+        .l()?;
+    if LOADS.get() == hooked {
+        return Err(
+            "The unsupported loader's SteamWorkshop loaded after the load hook stopped".into(),
+        );
+    }
+    let foreign = JClass::from(foreign);
+    for target in &download_events::TARGETS {
+        let entry = env.get_method_id(&foreign, target.name, target.descriptor)?;
+        if jvmti.method_modifiers(entry.into_raw())? & 0x0100 != 0 {
+            return Err("The unsupported loader's Workshop callbacks were transformed".into());
+        }
+        download_events::verify(target, &jvmti.bytecodes(entry.into_raw())?)?;
+    }
+    // The last bridge target: its definition settles the class notifications.
+    download_events::prepare(env)?;
+    let workshop = env.find_class(download_events::CLASS)?;
+    for target in &download_events::TARGETS {
+        let entry = env.get_method_id(&workshop, target.name, target.descriptor)?;
+        if jvmti.method_modifiers(entry.into_raw())? & 0x0100 == 0 {
+            return Err("The supported Workshop callbacks were not registered as native".into());
+        }
+    }
     // A fresh defining loader guarantees this thread really loads and prepares
     // another game class even if the earlier isolated loader already used it.
     let late_loader = env.new_object(
