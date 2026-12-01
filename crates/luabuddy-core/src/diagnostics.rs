@@ -137,22 +137,34 @@ impl DiagnosticReport {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         let result = (|| {
+            let mut text = serde_json::to_vec_pretty(self)
+                .map_err(|e| CoreError::new("diagnostics", e.to_string()).at(&temporary))?;
+            text.push(b'\n');
             let mut file = OpenOptions::new()
                 .create_new(true)
                 .write(true)
                 .open(&temporary)
                 .map_err(|e| CoreError::new("diagnostics", e.to_string()).at(&temporary))?;
-            serde_json::to_writer_pretty(&mut file, self)
-                .map_err(|e| CoreError::new("diagnostics", e.to_string()).at(&temporary))?;
-            file.write_all(b"\n")
-                .and_then(|()| file.sync_all())
+            file.write_all(&text)
                 .map_err(|e| CoreError::new("diagnostics", e.to_string()).at(&temporary))?;
             fs::rename(&temporary, destination)
-                .map_err(|e| CoreError::new("diagnostics", e.to_string()).at(destination))
+                .map_err(|e| CoreError::new("diagnostics", e.to_string()).at(destination))?;
+            Ok(file)
         })();
-        if result.is_err() {
-            let _ = fs::remove_file(&temporary);
+        match result {
+            // Readers see the whole new report from the rename on. Flushing it to
+            // the disk can take a large part of a second on a busy disk, and the
+            // game waits for this thread, so another thread does that.
+            Ok(file) => {
+                let _ = std::thread::Builder::new()
+                    .name("LuaBuddy diagnostics".into())
+                    .spawn(move || file.sync_all());
+                Ok(())
+            }
+            Err(error) => {
+                let _ = fs::remove_file(&temporary);
+                Err(error)
+            }
         }
-        result
     }
 }
