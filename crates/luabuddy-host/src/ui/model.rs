@@ -409,6 +409,8 @@ pub enum Act {
     Rescan,
     ShowMod(ModId),
     ShowContained(u64),
+    /// Subscribes to a supported mod and what it needs, downloads them, then turns it on.
+    Enable(ModId),
     Subscribe(u64),
     Update(u64),
     OpenPage(u64),
@@ -433,6 +435,7 @@ impl Act {
                 | Self::DontStartWithGame(_)
                 | Self::Reload(_)
                 | Self::LoadWaiting
+                | Self::Enable(_)
                 | Self::Subscribe(_)
                 | Self::Update(_)
                 | Self::RetryExtensions
@@ -452,6 +455,7 @@ impl Act {
             Self::Rescan => "rescan",
             Self::ShowMod(_) => "show-mod",
             Self::ShowContained(_) => "show-contained",
+            Self::Enable(_) => "enable",
             Self::Subscribe(_) => "subscribe",
             Self::Update(_) => "update",
             Self::OpenPage(_) => "open-page",
@@ -893,6 +897,148 @@ pub fn item_menu(view: &ItemView, world: World) -> Vec<Node> {
         ],
     ));
     nodes
+}
+
+/// Where enabling a supported mod has got to.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Delivery {
+    Waiting,
+    Subscribing,
+    Downloading,
+}
+
+/// A bundled profile whose mod is not installed, offered from its Workshop item.
+#[derive(Clone, Debug)]
+pub struct SupportedView {
+    pub id: ModId,
+    pub item: u64,
+    /// Steam's title once it answered, otherwise the mod ID.
+    pub title: String,
+    pub description: String,
+    pub bytes: Option<u64>,
+    /// Other Workshop items its page says it needs.
+    pub needs: usize,
+    pub state: Option<ItemState>,
+    pub delivery: Option<Delivery>,
+    /// What the profile says about how LuaBuddy runs it.
+    pub notes: Vec<String>,
+}
+
+impl SupportedView {
+    pub fn status(&self) -> String {
+        match self.delivery {
+            Some(Delivery::Waiting) => "Waiting to download",
+            Some(Delivery::Subscribing) => "Subscribing",
+            Some(Delivery::Downloading) => "Downloading",
+            None => match self.state {
+                Some(state) if state.downloading || state.download_pending => "Downloading",
+                Some(state) if state.subscribed => "Subscribed, not downloaded",
+                _ => "Not installed",
+            },
+        }
+        .into()
+    }
+
+    pub fn tone(&self) -> Tone {
+        match (self.delivery, self.state) {
+            (Some(_), _) => Tone::Waiting,
+            (None, Some(state)) if state.downloading || state.download_pending => Tone::Waiting,
+            _ => Tone::Muted,
+        }
+    }
+
+    pub fn matches(&self, filter: &str) -> bool {
+        self.title.to_lowercase().contains(filter)
+            || self.id.as_str().to_lowercase().contains(filter)
+            || self.description.to_lowercase().contains(filter)
+    }
+}
+
+pub fn supported_menu(view: &SupportedView, world: World) -> Vec<Node> {
+    let mut nodes = Vec::new();
+    if world.steam {
+        let needs = match view.needs {
+            0 => String::new(),
+            1 => " and the 1 item it needs".into(),
+            count => format!(" and the {count} items it needs"),
+        };
+        nodes.push(
+            Node::act("Enable", Act::Enable(view.id.clone()))
+                .hint(format!(
+                    "Subscribes to it{needs} with your Steam account, downloads, then turns it on."
+                ))
+                .blocked(
+                    view.delivery
+                        .map(|_| "It is on its way.".to_owned())
+                        .or_else(|| world.change_blocked()),
+                )
+                .main(),
+        );
+        nodes.push(Node::act("Open its page", Act::OpenPage(view.item)));
+    } else {
+        nodes.push(
+            Node::act("Open its page", Act::OpenPage(view.item))
+                .hint("Subscribe there, then choose Tools > Look for new mods.")
+                .main(),
+        );
+    }
+    nodes.extend(Node::group(
+        "Copy",
+        vec![
+            Node::act(
+                "Workshop link",
+                Act::Copy(workshop_url(view.item), "Workshop link copied."),
+            ),
+            Node::act(
+                "Workshop ID",
+                Act::Copy(view.item.to_string(), "Workshop ID copied."),
+            ),
+        ],
+    ));
+    nodes
+}
+
+pub fn supported_document(view: &SupportedView, world: World) -> Vec<Block> {
+    let mut blocks = vec![
+        Block::Title(view.title.clone()),
+        Block::Status(view.tone(), view.status()),
+        Block::Text(
+            Tone::Normal,
+            if world.steam {
+                "LuaBuddy supports this mod. Enable subscribes to it, downloads it and turns it on. Steam keeps it updated."
+            } else {
+                "LuaBuddy supports this mod. Subscribe to it on its Workshop page, then choose Tools > Look for new mods and turn it on in My mods."
+            }
+            .into(),
+        ),
+    ];
+    if !view.notes.is_empty() {
+        blocks.push(Block::Heading("How LuaBuddy runs it".into()));
+        blocks.push(Block::Text(Tone::Normal, view.notes.join(" ")));
+    }
+    blocks.push(Block::Heading("Details".into()));
+    blocks.push(Block::Fact(
+        "Mod ID".into(),
+        Tone::Normal,
+        view.id.to_string(),
+    ));
+    if view.needs > 0 {
+        blocks.push(Block::Fact(
+            "Needs".into(),
+            Tone::Normal,
+            plural(view.needs, "other Workshop item", "other Workshop items"),
+        ));
+    }
+    if let Some(bytes) = view.bytes {
+        blocks.push(Block::Fact("Size".into(), Tone::Normal, size(bytes)));
+    }
+    blocks.push(Block::Fact(
+        "Workshop ID".into(),
+        Tone::Normal,
+        view.item.to_string(),
+    ));
+    push_description(&mut blocks, &view.description);
+    blocks
 }
 
 /// Facts about the whole session that decide the window's own menu.

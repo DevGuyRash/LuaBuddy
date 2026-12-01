@@ -5,8 +5,8 @@ use super::{
     catalog::Catalog,
     entry, kit, menu,
     model::{
-        self, Act, Block, ItemView, ModView, Node, Requirement, Runtime, Section, State, Tone,
-        Totals, World,
+        self, Act, Block, ItemView, ModView, Node, Requirement, Runtime, Section, State,
+        SupportedView, Tone, Totals, World,
     },
     panes::{self, Face, List, Page, Row},
     set_callback,
@@ -54,6 +54,8 @@ pub enum Key {
     Mod(ModId),
     Folder(String),
     Item(u64),
+    /// A supported mod that is not installed yet.
+    Supported(ModId),
     /// A Workshop result that Steam returned without an identity.
     Nameless(String),
     Entry(u64),
@@ -64,17 +66,19 @@ pub enum Key {
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 enum Tab {
     Mods,
+    Supported,
     Workshop,
     Activity,
 }
 
 impl Tab {
-    const ALL: [Self; 3] = [Self::Mods, Self::Workshop, Self::Activity];
+    const ALL: [Self; 4] = [Self::Mods, Self::Supported, Self::Workshop, Self::Activity];
 
     /// How the journal names the tab.
     fn name(self) -> &'static str {
         match self {
             Self::Mods => "mods",
+            Self::Supported => "supported",
             Self::Workshop => "workshop",
             Self::Activity => "activity",
         }
@@ -84,6 +88,7 @@ impl Tab {
     fn control(self) -> &'static str {
         match self {
             Self::Mods => "tab-mods",
+            Self::Supported => "tab-supported",
             Self::Workshop => "tab-workshop",
             Self::Activity => "tab-activity",
         }
@@ -92,6 +97,7 @@ impl Tab {
     fn label(self) -> &'static str {
         match self {
             Self::Mods => "My mods",
+            Self::Supported => "Supported",
             Self::Workshop => "Workshop",
             Self::Activity => "Activity",
         }
@@ -100,6 +106,7 @@ impl Tab {
     fn placeholder(self) -> &'static str {
         match self {
             Self::Mods => "Filter your mods",
+            Self::Supported => "Filter supported mods",
             Self::Workshop => "Search",
             Self::Activity => "Search activity",
         }
@@ -114,6 +121,16 @@ pub struct Carried {
     texts: BTreeMap<Tab, String>,
     chosen: BTreeMap<Tab, Key>,
     folded: BTreeMap<Section, bool>,
+    enabling: Vec<Enabling>,
+}
+
+/// A supported mod the player chose to enable, waiting for its downloads.
+struct Enabling {
+    id: ModId,
+    /// Workshop items still to be delivered before it can be turned on.
+    items: BTreeSet<u64>,
+    /// Every item asked for on its behalf, so a missing requirement is fetched once.
+    asked: BTreeSet<u64>,
 }
 
 pub struct Screen {
@@ -135,6 +152,7 @@ pub struct Screen {
     live: Live,
     startup_at_open: BTreeSet<ModId>,
     workshop: Workshop,
+    enabling: Vec<Enabling>,
     entries: Vec<Entry>,
     /// The journal revision `entries` was copied at.
     journal_revision: Option<u64>,
@@ -204,6 +222,7 @@ impl Screen {
                 .clone(),
             live,
             workshop,
+            enabling: Vec::new(),
             entries: Vec::new(),
             journal_revision: None,
             shown_at: Instant::now(),
@@ -229,6 +248,7 @@ impl Screen {
             screen.texts = carried.texts;
             screen.chosen = carried.chosen;
             screen.folded = carried.folded;
+            screen.enabling = carried.enabling;
             let text = context.string(screen.text(screen.tab))?;
             context.invoke(&screen.search, "setText", &[text])?;
         }
@@ -302,6 +322,7 @@ impl Screen {
                 texts: std::mem::take(&mut self.texts),
                 chosen: std::mem::take(&mut self.chosen),
                 folded: std::mem::take(&mut self.folded),
+                enabling: std::mem::take(&mut self.enabling),
             }));
         }
         // New folders show at the poll's pace, not with a full refresh every frame.
@@ -334,6 +355,33 @@ impl Screen {
                 Progress::Items => self.dirty = true,
                 Progress::Status(text) => self.say(Tone::Waiting, text),
                 Progress::Failed(text) => self.say(Tone::Bad, text),
+                Progress::Undelivered(text) => {
+                    let stopped = std::mem::take(&mut self.enabling)
+                        .into_iter()
+                        .map(|enabling| self.catalog.title(&enabling.id))
+                        .collect::<Vec<_>>();
+                    self.say(
+                        Tone::Bad,
+                        if stopped.is_empty() {
+                            text
+                        } else {
+                            format!("Couldn't enable {}. {text}", stopped.join(", "))
+                        },
+                    );
+                    self.dirty = true;
+                }
+                Progress::Delivered(id) if self.enabling.iter().any(|e| e.items.contains(&id)) => {
+                    self.rescan_catalog(context)?;
+                    let mut finished = Vec::new();
+                    for enabling in &mut self.enabling {
+                        if enabling.items.remove(&id) && enabling.items.is_empty() {
+                            finished.push(enabling.id.clone());
+                        }
+                    }
+                    for id in finished {
+                        self.finish_enabling(context, &id)?;
+                    }
+                }
                 Progress::Delivered(id) => {
                     self.rescan_catalog(context)?;
                     let contained = self.catalog.contained(id);
@@ -537,6 +585,57 @@ impl Screen {
         Some(view)
     }
 
+    /// Bundled profiles that name the Workshop item publishing their mod.
+    fn supported(&self) -> Vec<(ModId, u64)> {
+        self.live
+            .templates
+            .iter()
+            .filter_map(|template| Some((template.id.clone(), template.item?)))
+            .collect()
+    }
+
+    fn supported_view(&self, id: &ModId, item: u64, detailed: bool) -> SupportedView {
+        let found = self.workshop.supported_item(item);
+        let state = self.workshop.state(item);
+        let delivery = if self.workshop.delivering() == Some(item) {
+            Some(if state.is_some_and(|state| state.subscribed) {
+                model::Delivery::Downloading
+            } else {
+                model::Delivery::Subscribing
+            })
+        } else if self.workshop.queued(item)
+            || self.enabling.iter().any(|enabling| &enabling.id == id)
+        {
+            Some(model::Delivery::Waiting)
+        } else {
+            None
+        };
+        let notes = if detailed {
+            self.live
+                .templates
+                .iter()
+                .find(|template| &template.id == id)
+                .and_then(|template| luabuddy_core::profile::read_text(&template.file).ok())
+                .map(|text| template_notes(&text))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        SupportedView {
+            id: id.clone(),
+            item,
+            title: found.map_or_else(|| id.to_string(), |found| found.title.clone()),
+            description: found
+                .map(|found| found.description.clone())
+                .unwrap_or_default(),
+            bytes: found.and_then(|found| found.size_bytes),
+            needs: found.map_or(0, |found| found.children.len()),
+            state,
+            delivery,
+            notes,
+        }
+    }
+
     // ---- Showing it ----
 
     fn refresh(&mut self, context: &mut Context<'_, '_>) -> Result<()> {
@@ -577,6 +676,7 @@ impl Screen {
         }
         let rows = match self.tab {
             Tab::Mods => self.mod_rows(mods),
+            Tab::Supported => self.supported_rows(),
             Tab::Workshop => self.item_rows(),
             Tab::Activity => {
                 let revision = log::revision();
@@ -681,6 +781,66 @@ impl Screen {
             if !folded {
                 rows.extend(items);
             }
+        }
+        rows
+    }
+
+    /// Every supported mod: installed ones as they read in My mods, the
+    /// others with what Enable would do.
+    fn supported_rows(&mut self) -> Vec<Row<Key>> {
+        let place = self.live.world.place;
+        let filter = self.filter();
+        let supported = self.supported();
+        let installed = supported
+            .iter()
+            .filter(|(id, _)| self.catalog.mods.contains_key(id))
+            .count();
+        self.summary = (
+            Tone::Muted,
+            format!("{} supported, {installed} installed", supported.len()),
+        );
+        let mut rows = Vec::new();
+        for (id, item) in supported {
+            if self.catalog.mods.contains_key(&id) {
+                let view = self.view(&id, false);
+                if !filter.is_empty() && !view.matches(&filter) {
+                    continue;
+                }
+                let (status, quiet) = view.row(place);
+                rows.push(Row {
+                    key: Key::Mod(id),
+                    text: view.title.clone(),
+                    face: Face::Item {
+                        status,
+                        tone: view.tone(place),
+                        quiet,
+                    },
+                });
+            } else {
+                let view = self.supported_view(&id, item, false);
+                if !filter.is_empty() && !view.matches(&filter) {
+                    continue;
+                }
+                rows.push(Row {
+                    key: Key::Supported(id),
+                    text: view.title.clone(),
+                    face: Face::Item {
+                        status: view.status(),
+                        tone: view.tone(),
+                        quiet: false,
+                    },
+                });
+            }
+        }
+        rows.sort_by_cached_key(|row| row.text.to_lowercase());
+        if rows.is_empty() {
+            rows.push(note(if filter.is_empty() {
+                "This LuaBuddy package lists no supported mods."
+            } else {
+                "No supported mod matches."
+            }));
+        } else if self.workshop.reading_supported() {
+            rows.push(note("Asking Steam for their names..."));
         }
         rows
     }
@@ -791,6 +951,21 @@ impl Screen {
                     Block::Fact("Path".into(), Tone::Muted, directory),
                 ]
             }
+            Some(Key::Supported(id)) => {
+                match self
+                    .supported()
+                    .into_iter()
+                    .find(|(supported, _)| *supported == id)
+                {
+                    Some((id, item)) => {
+                        let view = self.supported_view(&id, item, true);
+                        menu = model::supported_menu(&view, world);
+                        primary = model::primary(&menu);
+                        model::supported_document(&view, world)
+                    }
+                    None => self.orientation(),
+                }
+            }
             Some(Key::Item(id)) => match self.item(id) {
                 Some(view) => {
                     menu = model::item_menu(&view, world);
@@ -845,6 +1020,19 @@ impl Screen {
                         Place::SinglePlayer | Place::MainMenu => {
                             "Mods you turn on here load when you join a multiplayer server. For single player, the game's own mod list starts mods with the game."
                         }
+                    }
+                    .into(),
+                ),
+            ],
+            Tab::Supported => vec![
+                Block::Title(Tab::Supported.label().into()),
+                Block::Status(self.summary.0, self.summary.1.clone()),
+                Block::Text(
+                    Tone::Normal,
+                    if self.live.world.steam {
+                        "Mods LuaBuddy knows how to load. Choose one you don't have and press Enable: LuaBuddy subscribes to it, downloads it and turns it on. Steam keeps it updated, and LuaBuddy needs nothing new when it does."
+                    } else {
+                        "Mods LuaBuddy knows how to load. Subscribe to one on its Workshop page, then choose Tools > Look for new mods and turn it on here."
                     }
                     .into(),
                 ),
@@ -997,6 +1185,14 @@ impl Screen {
             && let Err(error) = self.workshop.open(self.workshop.source, &text)
         {
             self.workshop.problem = Some(error);
+        }
+        if tab == Tab::Supported {
+            let items = self
+                .supported()
+                .into_iter()
+                .map(|(_, item)| item)
+                .collect::<Vec<_>>();
+            self.workshop.read_supported(&items);
         }
         self.reread(context)?;
         self.refresh(context)
@@ -1448,6 +1644,15 @@ impl Unread {
 /// The last part of a path, whichever separator it uses.
 fn last_component(path: &str) -> &str {
     path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
+/// The comment lines of a profile, which say how LuaBuddy runs its mod.
+fn template_notes(text: &str) -> Vec<String> {
+    text.lines()
+        .filter_map(|line| line.trim_start().strip_prefix('#'))
+        .map(|line| line.trim().to_owned())
+        .filter(|line| !line.is_empty())
+        .collect()
 }
 
 fn note(text: &str) -> Row<Key> {

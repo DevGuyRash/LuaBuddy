@@ -127,6 +127,10 @@ pub struct Profile {
     pub enabled: bool,
     pub path: Option<PathBuf>,
     pub workshop: Option<u64>,
+    /// The Workshop item that publishes this mod, which the in-game Supported
+    /// list subscribes to. Unlike `workshop`, it never limits where the mod is found.
+    #[serde(default)]
+    pub item: Option<u64>,
     pub requires: Vec<ModId>,
     pub after: Vec<ModId>,
     pub before: Vec<ModId>,
@@ -151,7 +155,7 @@ impl Profile {
             let values = parse_properties(text)?;
             const KEYS: &[&str] = &[
                 "id", "path", "enabled", "exclude", "preload", "hook", "requires", "after",
-                "before", "mount", "replay", "workshop", "cleanup", "live", "patch",
+                "before", "mount", "replay", "workshop", "item", "cleanup", "live", "patch",
             ];
             for key in values.keys() {
                 if !KEYS.contains(&key.as_str()) && !key.starts_with("excludeWhen.") {
@@ -191,27 +195,27 @@ impl Profile {
                     Some(file.parent().unwrap_or(Path::new(".")).join(value(key)))
                 }
             };
-            let workshop = if value("workshop").is_empty() {
-                None
-            } else {
-                let raw = value("workshop");
-                if raw.len() > 18 || !raw.bytes().all(|b| b.is_ascii_digit()) {
-                    return Err(CoreError::new(
-                        "profile",
-                        "workshop must be a positive numeric item ID of at most 18 digits",
-                    ));
+            let item_id = |key: &str| -> Result<Option<u64>, CoreError> {
+                let raw = value(key);
+                if raw.is_empty() {
+                    return Ok(None);
                 }
-                let number = raw
-                    .parse::<u64>()
-                    .map_err(|_| CoreError::new("profile", "Invalid Workshop item ID"))?;
-                if number == 0 {
-                    return Err(CoreError::new(
+                match raw.parse::<u64>() {
+                    Ok(number)
+                        if number > 0
+                            && raw.len() <= 18
+                            && raw.bytes().all(|b| b.is_ascii_digit()) =>
+                    {
+                        Ok(Some(number))
+                    }
+                    _ => Err(CoreError::new(
                         "profile",
-                        "workshop must be a positive numeric item ID",
-                    ));
+                        format!("{key} must be a positive numeric item ID of at most 18 digits"),
+                    )),
                 }
-                Some(number)
             };
+            let workshop = item_id("workshop")?;
+            let item = item_id("item")?;
             let mut replay = BTreeSet::new();
             for event in split_list(value("replay")) {
                 replay.insert(match event.as_str() {
@@ -276,6 +280,7 @@ impl Profile {
                 enabled: boolean("enabled", true)?,
                 path: relative("path"),
                 workshop,
+                item,
                 requires: ids("requires")?,
                 after: ids("after")?,
                 before: ids("before")?,

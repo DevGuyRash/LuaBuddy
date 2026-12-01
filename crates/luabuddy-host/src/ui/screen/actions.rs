@@ -84,6 +84,7 @@ impl Screen {
         act: Act,
     ) -> Result<(Tone, String)> {
         match act {
+            Act::Enable(id) => self.enable(context, id),
             Act::TurnOn(id) => {
                 let changed = self.turn_on(context, &id)?;
                 Ok((
@@ -324,6 +325,136 @@ impl Screen {
         }
     }
 
+    /// Turns a supported mod on when it is installed; otherwise subscribes to
+    /// it and the Workshop items its page says it needs, and turns it on once
+    /// they arrive.
+    fn enable(&mut self, context: &mut Context<'_, '_>, id: ModId) -> Result<(Tone, String)> {
+        let item = self
+            .supported()
+            .into_iter()
+            .find(|(supported, _)| *supported == id)
+            .map(|(_, item)| item)
+            .ok_or_else(|| format!("{id} isn't one of the supported mods."))?;
+        if self.catalog.mods.contains_key(&id) {
+            return self.enable_installed(context, &id);
+        }
+        self.require_no_pending_options(context)?;
+        let mut items = vec![item];
+        if let Some(found) = self.workshop.supported_item(item) {
+            items.extend(found.children.iter().map(|child| child.get()));
+        }
+        self.workshop.deliver(&items)?;
+        let title = self.supported_view(&id, item, false).title;
+        self.enabling.retain(|enabling| enabling.id != id);
+        self.enabling.push(Enabling {
+            id,
+            items: items.iter().copied().collect(),
+            asked: items.into_iter().collect(),
+        });
+        self.dirty = true;
+        Ok((
+            Tone::Waiting,
+            format!("Getting {title} from the Workshop..."),
+        ))
+    }
+
+    /// Takes the step an installed mod's state calls for to run it.
+    fn enable_installed(
+        &mut self,
+        context: &mut Context<'_, '_>,
+        id: &ModId,
+    ) -> Result<(Tone, String)> {
+        let place = self.live.world.place;
+        let view = self.view(id, true);
+        match model::primary(&model::mod_menu(&view, self.live.world)) {
+            Some(Node {
+                act: Some(act @ (Act::TurnOn(_) | Act::LoadNow(_) | Act::StartWithGame(_))),
+                blocked: None,
+                ..
+            }) => self.perform(context, act),
+            Some(Node {
+                blocked: Some(reason),
+                ..
+            }) => Ok((Tone::Warning, reason)),
+            _ => Ok((
+                view.tone(place),
+                format!("{}: {}", view.title, view.status(place)),
+            )),
+        }
+    }
+
+    /// Every download for a mod being enabled has arrived. Fetches requirements
+    /// the supported list knows that are still missing, then turns it on.
+    pub(super) fn finish_enabling(
+        &mut self,
+        context: &mut Context<'_, '_>,
+        id: &ModId,
+    ) -> Result<()> {
+        let Some(index) = self.enabling.iter().position(|enabling| &enabling.id == id) else {
+            return Ok(());
+        };
+        if !self.catalog.mods.contains_key(id) {
+            self.enabling.remove(index);
+            self.say(
+                Tone::Bad,
+                format!("Downloaded, but the game found no mod with the ID {id} in it."),
+            );
+            return Ok(());
+        }
+        let fresh = self
+            .missing_supported(id)
+            .into_iter()
+            .filter(|item| !self.enabling[index].asked.contains(item))
+            .collect::<Vec<_>>();
+        if !fresh.is_empty() {
+            if let Err(error) = self.workshop.deliver(&fresh) {
+                self.enabling.remove(index);
+                self.say(
+                    Tone::Bad,
+                    format!("Couldn't enable {}. {error}", self.catalog.title(id)),
+                );
+                return Ok(());
+            }
+            let enabling = &mut self.enabling[index];
+            enabling.items.extend(&fresh);
+            enabling.asked.extend(&fresh);
+            let title = self.catalog.title(id);
+            self.say(Tone::Waiting, format!("Getting what {title} needs..."));
+            return Ok(());
+        }
+        self.enabling.remove(index);
+        self.chosen.insert(Tab::Supported, Key::Mod(id.clone()));
+        self.run(context, Act::Enable(id.clone()))
+    }
+
+    /// Workshop items of supported mods that this mod needs, directly or
+    /// through installed requirements, and that are not installed.
+    fn missing_supported(&self, id: &ModId) -> Vec<u64> {
+        let supported = self.supported();
+        let mut pending = vec![id.clone()];
+        let mut seen = BTreeSet::new();
+        let mut items = Vec::new();
+        while let Some(next) = pending.pop() {
+            if !seen.insert(next.clone()) {
+                continue;
+            }
+            for needed in self
+                .catalog
+                .direct_requirements(&next, &self.live.effective)
+            {
+                if self.catalog.mods.contains_key(&needed) {
+                    pending.push(needed);
+                } else if !self.live.active.contains(&needed)
+                    && let Some((_, item)) = supported.iter().find(|(id, _)| *id == needed)
+                    && !items.contains(item)
+                {
+                    items.push(*item);
+                }
+            }
+        }
+        items
+    }
+
     pub(super) fn turn_on(&mut self, context: &mut Context<'_, '_>, id: &ModId) -> Result<usize> {
         self.require_no_pending_options(context)?;
         self.catalog.finish(context);
@@ -380,7 +511,8 @@ pub(super) fn subject(act: &Act) -> Option<ModId> {
         | Act::StartWithGame(id)
         | Act::DontStartWithGame(id)
         | Act::Reload(id)
-        | Act::ShowMod(id) => Some(id.clone()),
+        | Act::ShowMod(id)
+        | Act::Enable(id) => Some(id.clone()),
         Act::TurnOff(ids) => ids.first().cloned(),
         _ => None,
     }
