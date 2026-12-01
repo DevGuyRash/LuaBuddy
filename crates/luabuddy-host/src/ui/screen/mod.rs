@@ -585,6 +585,23 @@ impl Screen {
         Some(view)
     }
 
+    fn is_enabling(&self, id: &ModId) -> bool {
+        self.enabling.iter().any(|enabling| &enabling.id == id)
+    }
+
+    /// The window is closing. Hands back what must outlive it: a download or
+    /// a mod being enabled, which the next window picks up and finishes.
+    pub fn unfinished(&mut self) -> Option<Carried> {
+        (self.workshop.busy() || !self.enabling.is_empty()).then(|| Carried {
+            tab: self.tab,
+            workshop: std::mem::take(&mut self.workshop),
+            texts: std::mem::take(&mut self.texts),
+            chosen: std::mem::take(&mut self.chosen),
+            folded: std::mem::take(&mut self.folded),
+            enabling: std::mem::take(&mut self.enabling),
+        })
+    }
+
     /// Bundled profiles that name the Workshop item publishing their mod.
     fn supported(&self) -> Vec<(ModId, u64)> {
         self.live
@@ -603,9 +620,7 @@ impl Screen {
             } else {
                 model::Delivery::Subscribing
             })
-        } else if self.workshop.queued(item)
-            || self.enabling.iter().any(|enabling| &enabling.id == id)
-        {
+        } else if self.workshop.queued(item) || self.is_enabling(id) {
             Some(model::Delivery::Waiting)
         } else {
             None
@@ -630,6 +645,7 @@ impl Screen {
                 .unwrap_or_default(),
             bytes: found.and_then(|found| found.size_bytes),
             needs: found.map_or(0, |found| found.children.len()),
+            asking: found.is_none() && self.workshop.reading_supported(),
             state,
             delivery,
             notes,
@@ -801,19 +817,19 @@ impl Screen {
         );
         let mut rows = Vec::new();
         for (id, item) in supported {
-            if self.catalog.mods.contains_key(&id) {
+            // The list has no sections to say a mod's state, so each row says it.
+            if self.catalog.mods.contains_key(&id) && !self.is_enabling(&id) {
                 let view = self.view(&id, false);
                 if !filter.is_empty() && !view.matches(&filter) {
                     continue;
                 }
-                let (status, quiet) = view.row(place);
                 rows.push(Row {
-                    key: Key::Mod(id),
+                    key: Key::Supported(id),
                     text: view.title.clone(),
                     face: Face::Item {
-                        status,
+                        status: view.status(place),
                         tone: view.tone(place),
-                        quiet,
+                        quiet: false,
                     },
                 });
             } else {
@@ -957,6 +973,25 @@ impl Screen {
                     .into_iter()
                     .find(|(supported, _)| *supported == id)
                 {
+                    Some((id, _))
+                        if self.catalog.mods.contains_key(&id) && !self.is_enabling(&id) =>
+                    {
+                        let view = self.view(&id, true);
+                        let path = self
+                            .catalog
+                            .mods
+                            .get(&id)
+                            .and_then(|found| found.poster.clone());
+                        picture = path.and_then(|path| self.picture(context, &path));
+                        menu = model::mod_menu(&view, world);
+                        // A requirement the Supported list can fetch is fetched by Enable.
+                        let missing = self.missing_supported(&id).len();
+                        if missing > 0 && world.steam {
+                            menu = model::with_enable(menu, &id, missing, world);
+                        }
+                        primary = model::primary(&menu);
+                        model::mod_document(&view, world)
+                    }
                     Some((id, item)) => {
                         let view = self.supported_view(&id, item, true);
                         menu = model::supported_menu(&view, world);
@@ -991,7 +1026,12 @@ impl Screen {
             },
             _ => self.orientation(),
         };
-        if primary.is_none() && !matches!(self.list.selected, Some(Key::Mod(_) | Key::Header(_))) {
+        if primary.is_none()
+            && !matches!(
+                self.list.selected,
+                Some(Key::Mod(_) | Key::Header(_) | Key::Supported(_))
+            )
+        {
             primary = menu.iter().find(|node| node.act.is_some()).cloned();
         }
         self.actions = menu;

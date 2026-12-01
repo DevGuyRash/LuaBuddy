@@ -918,6 +918,8 @@ pub struct SupportedView {
     pub bytes: Option<u64>,
     /// Other Workshop items its page says it needs.
     pub needs: usize,
+    /// Steam has not said yet what it needs.
+    pub asking: bool,
     pub state: Option<ItemState>,
     pub delivery: Option<Delivery>,
     /// What the profile says about how LuaBuddy runs it.
@@ -970,6 +972,10 @@ pub fn supported_menu(view: &SupportedView, world: World) -> Vec<Node> {
                 .blocked(
                     view.delivery
                         .map(|_| "It is on its way.".to_owned())
+                        .or_else(|| {
+                            view.asking
+                                .then(|| "Asking Steam what it needs first.".to_owned())
+                        })
                         .or_else(|| world.change_blocked()),
                 )
                 .main(),
@@ -995,6 +1001,25 @@ pub fn supported_menu(view: &SupportedView, world: World) -> Vec<Node> {
             ),
         ],
     ));
+    nodes
+}
+
+/// Puts Enable first for an installed mod missing a supported requirement,
+/// which turning it on alone would fail on.
+pub fn with_enable(menu: Vec<Node>, id: &ModId, missing: usize, world: World) -> Vec<Node> {
+    let mut nodes = vec![
+        Node::act("Enable", Act::Enable(id.clone()))
+            .hint(format!(
+                "Subscribes to {} it needs with your Steam account, downloads, then turns it on.",
+                plural(missing, "supported mod", "supported mods")
+            ))
+            .blocked(world.change_blocked())
+            .main(),
+    ];
+    nodes.extend(menu.into_iter().map(|mut node| {
+        node.main = false;
+        node
+    }));
     nodes
 }
 

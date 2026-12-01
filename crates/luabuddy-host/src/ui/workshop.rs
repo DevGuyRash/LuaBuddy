@@ -317,12 +317,14 @@ impl Workshop {
     }
 
     /// Reads the details of the supported items once, a page at a time.
+    /// Items Steam did not describe before are asked about again.
     pub fn read_supported(&mut self, ids: &[u64]) {
-        if self.steam.is_none() || !self.supported.is_empty() || self.supported_query.is_some() {
+        if self.steam.is_none() || self.supported_query.is_some() {
             return;
         }
         self.supported_unread = ids
             .iter()
+            .filter(|id| self.supported_item(**id).is_none())
             .filter_map(|id| steam::ItemId::new(*id).ok())
             .collect();
         if let Err(error) = self.read_supported_page() {
@@ -359,12 +361,22 @@ impl Workshop {
     /// subscribed first when it isn't yet, and skipped when it is ready.
     pub fn deliver(&mut self, ids: &[u64]) -> Result<()> {
         self.steam()?;
+        let mut added = Vec::new();
         for id in ids {
             if !self.queue.contains(id) && self.delivering() != Some(*id) {
                 self.queue.push_back(*id);
+                added.push(*id);
             }
         }
-        self.start_next()
+        // A request Steam refused at once leaves nothing of itself queued.
+        self.start_next().inspect_err(|_| {
+            self.queue.retain(|id| !added.contains(id));
+        })
+    }
+
+    /// A delivery is running or waiting, which must outlive the window.
+    pub fn busy(&self) -> bool {
+        self.delivery.is_some() || !self.queue.is_empty() || !self.ready.is_empty()
     }
 
     /// The item being subscribed to or downloaded now.

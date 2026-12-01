@@ -60,6 +60,14 @@ To cancel a queued registration before the next process claims it, run the follo
 luabuddy deselect --mod Example --once
 ```
 
+## Enable a supported mod
+
+1. Open **Supported**. It lists every mod LuaBuddy has a profile for. Installed mods show their state as in **My mods**; the others read **Not installed**.
+2. Select one to see what it is, how LuaBuddy runs it, its size, and how many other Workshop items it needs.
+3. Choose **Enable**. LuaBuddy subscribes to it and those items with your Steam account and downloads them one after another; the status line follows each download.
+4. When they arrive, LuaBuddy reads your mod folders again, fetches any other supported mod it requires, and turns it on. On a server it loads at once; in the menu it loads when you join. A mod that must start with the game is added to the game's mod list for the next launch instead.
+5. Steam keeps the mod up to date. To stop using it, turn it off in **My mods**; that doesn't unsubscribe it.
+
 ## Download and select a Workshop mod
 
 1. Open **Workshop**. **Subscribed** lists your subscriptions and filters them as you type; **All of the Workshop** searches Steam. Scroll to the end for more results.

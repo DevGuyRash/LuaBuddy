@@ -335,12 +335,18 @@ impl Screen {
             .find(|(supported, _)| *supported == id)
             .map(|(_, item)| item)
             .ok_or_else(|| format!("{id} isn't one of the supported mods."))?;
-        if self.catalog.mods.contains_key(&id) {
+        let installed = self.catalog.mods.contains_key(&id);
+        let mut items = if installed {
+            // Installed, but needing another supported mod that is not.
+            self.missing_supported(&id)
+        } else {
+            vec![item]
+        };
+        if !self.workshop.available() || items.is_empty() {
             return self.enable_installed(context, &id);
         }
         self.require_no_pending_options(context)?;
-        let mut items = vec![item];
-        if let Some(found) = self.workshop.supported_item(item) {
+        if !installed && let Some(found) = self.workshop.supported_item(item) {
             items.extend(found.children.iter().map(|child| child.get()));
         }
         self.workshop.deliver(&items)?;
@@ -423,13 +429,12 @@ impl Screen {
             return Ok(());
         }
         self.enabling.remove(index);
-        self.chosen.insert(Tab::Supported, Key::Mod(id.clone()));
         self.run(context, Act::Enable(id.clone()))
     }
 
     /// Workshop items of supported mods that this mod needs, directly or
     /// through installed requirements, and that are not installed.
-    fn missing_supported(&self, id: &ModId) -> Vec<u64> {
+    pub(super) fn missing_supported(&self, id: &ModId) -> Vec<u64> {
         let supported = self.supported();
         let mut pending = vec![id.clone()];
         let mut seen = BTreeSet::new();
