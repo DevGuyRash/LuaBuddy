@@ -41,6 +41,8 @@ struct Handles {
     stream_new: JMethodID,
     reader: GlobalRef,
     reader_new: JMethodID,
+    buffered: GlobalRef,
+    buffered_new: JMethodID,
     read: JMethodID,
     lexer: GlobalRef,
     compile: JStaticMethodID,
@@ -92,12 +94,14 @@ fn resolve(env: &mut JNIEnv<'_>) -> jni::errors::Result<Handles> {
     };
     let stream = class(env, "java/io/ByteArrayInputStream")?;
     let reader = class(env, "java/io/InputStreamReader")?;
+    let buffered = class(env, "java/io/BufferedReader")?;
     let lexer = class(env, "org/luaj/kahluafork/compiler/LexState")?;
     let closure = class(env, "se/krka/kahlua/vm/LuaClosure")?;
     Ok(Handles {
         stream_new: env.get_method_id(as_class(&stream), "<init>", "([B)V")?,
         reader_new: env.get_method_id(as_class(&reader), "<init>", "(Ljava/io/InputStream;)V")?,
-        read: env.get_method_id(as_class(&reader), "read", "()I")?,
+        buffered_new: env.get_method_id(as_class(&buffered), "<init>", "(Ljava/io/Reader;)V")?,
+        read: env.get_method_id(as_class(&buffered), "read", "()I")?,
         compile: env.get_static_method_id(
             as_class(&lexer),
             "compile",
@@ -110,6 +114,7 @@ fn resolve(env: &mut JNIEnv<'_>) -> jni::errors::Result<Handles> {
         )?,
         stream,
         reader,
+        buffered,
         lexer,
         closure,
     })
@@ -204,7 +209,8 @@ fn prototype(env: &mut JNIEnv<'_>, filename: &str, text: &str) -> Result<GlobalR
     let handles = handles().ok_or("The game's Lua compiler is unavailable")?;
     match env.with_local_frame(16, |env| {
         // loadstring encodes the text as UTF-8 and decodes it with the default
-        // charset; a Rust string's bytes are that same encoding.
+        // charset; a Rust string's bytes are that same encoding. The lexer reads
+        // one character at a time, so the same decoder is buffered.
         let bytes = env.byte_array_from_slice(text.as_bytes())?;
         // SAFETY: each ID was resolved on the class it is used with, and the
         // arguments match its descriptor.
@@ -215,11 +221,20 @@ fn prototype(env: &mut JNIEnv<'_>, filename: &str, text: &str) -> Result<GlobalR
                 &[jvalue { l: bytes.as_raw() }],
             )
         }?;
-        let reader = unsafe {
+        let decoder = unsafe {
             env.new_object_unchecked(
                 as_class(&handles.reader),
                 handles.reader_new,
                 &[jvalue { l: stream.as_raw() }],
+            )
+        }?;
+        let reader = unsafe {
+            env.new_object_unchecked(
+                as_class(&handles.buffered),
+                handles.buffered_new,
+                &[jvalue {
+                    l: decoder.as_raw(),
+                }],
             )
         }?;
         let first = unsafe {

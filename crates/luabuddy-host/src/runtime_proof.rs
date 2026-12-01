@@ -603,6 +603,13 @@ fn baseline(env: &mut JNIEnv<'_>, fixture: &Fixture) -> Result<()> {
         "client/Fixture/Ready.lua",
         "libraryClient = (libraryClient or 0) + 1; libraryReady = true",
     )?;
+    // Split a supplementary character across the compiler reader's first buffer.
+    let padding = " ".repeat(8191 - "encodingProbe = [[".len());
+    fixture.module(
+        "Consumer",
+        "shared/Fixture/Encoding.lua",
+        &format!("{padding}encodingProbe = [[🚲 café]]"),
+    )?;
     fixture.module("Consumer", "shared/Fixture/Overlay.lua", "return 42")?;
     fixture.write(
         "mods/Consumer/common/media/lua/shared/Fixture/Overlay.lua",
@@ -654,6 +661,13 @@ fn baseline(env: &mut JNIEnv<'_>, fixture: &Fixture) -> Result<()> {
     fixture.profile("Last", "after=First\n")?;
     let mut context = fresh(env)?;
     trigger(&mut context, "OnGameStart")?;
+    let encoding = context.global("encodingProbe")?;
+    let source = context.string("return [[🚲 café]]")?;
+    let reference = context.call_global("loadstring", &[source])?;
+    let expected = context.call(&reference[0], &[])?;
+    if context.text(&encoding)? != context.text(&expected[0])? {
+        return Err("Restored text differs from native Kahlua at a buffer boundary".into());
+    }
     for name in ["lateImport", "makeNested", "nestedCallback"] {
         let closure = context.global(name)?;
         let filename = context.jni(|env| {

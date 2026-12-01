@@ -1,8 +1,8 @@
 use jni::{
     JNIEnv,
     objects::{
-        GlobalRef, JClass, JMethodID, JObject, JObjectArray, JStaticFieldID, JStaticMethodID,
-        JString, JValue,
+        GlobalRef, JClass, JFieldID, JMethodID, JObject, JObjectArray, JStaticFieldID,
+        JStaticMethodID, JString, JValue,
     },
     signature::{JavaType, Primitive, ReturnType},
     sys::jvalue,
@@ -654,9 +654,36 @@ impl<'a, 'vm> Context<'a, 'vm> {
     pub fn compile(&mut self, text: &str, filename: &str) -> Result<Value> {
         let environment = self.environment.clone();
         self.jni(|env| {
-            let source = env.new_string(text)?; let filename = env.new_string(filename)?;
-            let closure = env.call_static_method("se/krka/kahlua/luaj/compiler/LuaCompiler", "loadstring", "(Ljava/lang/String;Ljava/lang/String;Lse/krka/kahlua/vm/KahluaTable;)Lse/krka/kahlua/vm/LuaClosure;", &[JValue::Object(&source), JValue::Object(&filename), JValue::Object(environment.object())])?.l()?;
-            let prototype = env.get_field(&closure, "prototype", "Lse/krka/kahlua/vm/Prototype;")?.l()?;
+            // Kahlua reads one character at a time. Buffer the same default-charset
+            // decoder loadstring uses over the source's UTF-8 bytes.
+            let bytes = env.byte_array_from_slice(text.as_bytes())?;
+            let stream = env.new_object(
+                "java/io/ByteArrayInputStream",
+                "([B)V",
+                &[JValue::Object(&bytes)],
+            )?;
+            let decoder = env.new_object(
+                "java/io/InputStreamReader",
+                "(Ljava/io/InputStream;)V",
+                &[JValue::Object(&stream)],
+            )?;
+            let reader = env.new_object(
+                "java/io/BufferedReader",
+                "(Ljava/io/Reader;)V",
+                &[JValue::Object(&decoder)],
+            )?;
+            let filename = env.new_string(filename)?;
+            let closure = env
+                .call_static_method(
+                    "se/krka/kahlua/luaj/compiler/LuaCompiler",
+                    "loadis",
+                    "(Ljava/io/Reader;Ljava/lang/String;Lse/krka/kahlua/vm/KahluaTable;)Lse/krka/kahlua/vm/LuaClosure;",
+                    &[JValue::Object(&reader), JValue::Object(&filename), JValue::Object(environment.object())],
+                )?
+                .l()?;
+            let prototype = env
+                .get_field(&closure, "prototype", "Lse/krka/kahlua/vm/Prototype;")?
+                .l()?;
             source_metadata(env, &prototype, &filename)?;
             Value::retain(env, closure)
         })
@@ -734,49 +761,51 @@ pub fn source_metadata(
 ) -> jni::errors::Result<()> {
     let path = env.get_string(filename)?.to_string_lossy().into_owned();
     let file = env.new_string(path.rsplit('/').next().unwrap_or(&path))?;
-    label(env, prototype, filename, &file)
+    let class = env.get_object_class(prototype)?;
+    let fields = PrototypeFields {
+        filename: env.get_field_id(&class, "filename", "Ljava/lang/String;")?,
+        file: env.get_field_id(&class, "file", "Ljava/lang/String;")?,
+        name: env.get_field_id(&class, "name", "Ljava/lang/String;")?,
+        children: env.get_field_id(&class, "prototypes", "[Lse/krka/kahlua/vm/Prototype;")?,
+    };
+    fields.stamp(env, prototype, filename, &file)
 }
 
-fn label(
-    env: &mut JNIEnv<'_>,
-    prototype: &JObject<'_>,
-    filename: &JString<'_>,
-    file: &JString<'_>,
-) -> jni::errors::Result<()> {
-    env.set_field(
-        prototype,
-        "filename",
-        "Ljava/lang/String;",
-        JValue::Object(filename),
-    )?;
-    env.set_field(
-        prototype,
-        "file",
-        "Ljava/lang/String;",
-        JValue::Object(file),
-    )?;
-    if env
-        .get_field(prototype, "name", "Ljava/lang/String;")?
-        .l()?
-        .is_null()
-    {
-        env.set_field(
-            prototype,
-            "name",
-            "Ljava/lang/String;",
-            JValue::Object(filename),
-        )?;
-    }
-    let children = env
-        .get_field(prototype, "prototypes", "[Lse/krka/kahlua/vm/Prototype;")?
-        .l()?;
-    if !children.is_null() {
-        let children = JObjectArray::from(children);
-        for index in 0..env.get_array_length(&children)? {
-            let child = env.get_object_array_element(&children, index)?;
-            let child = env.auto_local(child);
-            label(env, &child, filename, file)?;
+struct PrototypeFields {
+    filename: JFieldID,
+    file: JFieldID,
+    name: JFieldID,
+    children: JFieldID,
+}
+
+impl PrototypeFields {
+    fn stamp(
+        &self,
+        env: &mut JNIEnv<'_>,
+        prototype: &JObject<'_>,
+        filename: &JString<'_>,
+        file: &JString<'_>,
+    ) -> jni::errors::Result<()> {
+        env.set_field_unchecked(prototype, self.filename, JValue::Object(filename))?;
+        env.set_field_unchecked(prototype, self.file, JValue::Object(file))?;
+        let name = env
+            .get_field_unchecked(prototype, self.name, ReturnType::Object)?
+            .l()?;
+        let name = env.auto_local(name);
+        if name.is_null() {
+            env.set_field_unchecked(prototype, self.name, JValue::Object(filename))?;
         }
+        let children = env
+            .get_field_unchecked(prototype, self.children, ReturnType::Object)?
+            .l()?;
+        let children = env.auto_local(JObjectArray::from(children));
+        if !children.is_null() {
+            for index in 0..env.get_array_length(&*children)? {
+                let child = env.get_object_array_element(&*children, index)?;
+                let child = env.auto_local(child);
+                self.stamp(env, &child, filename, file)?;
+            }
+        }
+        Ok(())
     }
-    Ok(())
 }
