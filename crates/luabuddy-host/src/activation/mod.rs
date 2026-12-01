@@ -3,7 +3,8 @@
 use crate::lua::Result;
 use luabuddy_core::{Profile, profile::LivePolicy};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
+    ffi::OsString,
     fs,
     path::{Path, PathBuf},
 };
@@ -89,7 +90,8 @@ pub fn assess(profile: &Profile, roots: &[PathBuf], templates: &[Profile]) -> Re
         .unwrap_or(LivePolicy::Auto);
     let mut components = BTreeSet::new();
     for root in roots {
-        for media in resource_paths(root, "media")? {
+        let mut listings = BTreeMap::new();
+        for media in resource_paths(root, "media", &mut listings)? {
             if contains_tile_definitions(&media)? {
                 components.insert(StartupComponent::TileDefinitions);
                 break;
@@ -113,7 +115,7 @@ pub fn assess(profile: &Profile, roots: &[PathBuf], templates: &[Profile]) -> Re
                 StartupComponent::SandboxOptions,
             ),
         ] {
-            for candidate in resource_paths(root, relative)? {
+            for candidate in resource_paths(root, relative, &mut listings)? {
                 if contains_file(&candidate, kinds, &mut BTreeSet::new())? {
                     components.insert(component);
                     break;
@@ -141,9 +143,9 @@ pub fn assess(profile: &Profile, roots: &[PathBuf], templates: &[Profile]) -> Re
 }
 
 fn contains_tile_definitions(root: &Path) -> Result<bool> {
-    let mut pending = vec![root.to_owned()];
+    let mut pending = vec![(root.to_owned(), None)];
     let mut visited = BTreeSet::new();
-    while let Some(path) = pending.pop() {
+    while let Some((path, canonical)) = pending.pop() {
         if !path.exists() {
             continue;
         }
@@ -157,60 +159,72 @@ fn contains_tile_definitions(root: &Path) -> Result<bool> {
             }
             continue;
         }
-        let canonical = path
-            .canonicalize()
-            .map_err(|error| format!("Inspect tile definitions {}: {error}", path.display()))?;
-        if !visited.insert(canonical) {
+        let canonical = match canonical {
+            Some(path) => path,
+            None => path
+                .canonicalize()
+                .map_err(|error| format!("Inspect tile definitions {}: {error}", path.display()))?,
+        };
+        if !visited.insert(canonical.clone()) {
             continue;
         }
         for entry in fs::read_dir(&path)
             .map_err(|error| format!("Inspect tile definitions {}: {error}", path.display()))?
         {
-            pending.push(
-                entry
-                    .map_err(|error| {
-                        format!("Inspect tile definitions {}: {error}", path.display())
-                    })?
-                    .path(),
-            );
+            let entry = entry
+                .map_err(|error| format!("Inspect tile definitions {}: {error}", path.display()))?;
+            let kind = entry.file_type().ok();
+            let path = entry.path();
+            if kind.is_some_and(|kind| kind.is_file())
+                && !path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("tiles"))
+            {
+                continue;
+            }
+            // An ordinary Unix directory entry adds exactly one component to
+            // the parent's canonical path. Resolve links and unknown types.
+            let child = (cfg!(unix) && kind.is_some_and(|kind| kind.is_dir()))
+                .then(|| canonical.join(entry.file_name()));
+            pending.push((path, child));
         }
     }
     Ok(false)
 }
 
-fn resource_paths(root: &Path, relative: &str) -> Result<Vec<PathBuf>> {
+fn resource_paths(
+    root: &Path,
+    relative: &str,
+    listings: &mut BTreeMap<PathBuf, Vec<OsString>>,
+) -> Result<Vec<PathBuf>> {
     let mut candidates = vec![root.to_owned()];
     for segment in relative.split('/') {
         let mut matching = Vec::new();
         for directory in candidates {
-            match fs::metadata(&directory) {
-                Ok(_) => (),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => {
-                    return Err(format!(
-                        "Inspect startup resource directory {}: {error}",
-                        directory.display()
-                    ));
+            let names = match listings.entry(directory.clone()) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    let names = match fs::read_dir(&directory) {
+                        Ok(entries) => entries
+                            .map(|entry| entry.map(|e| e.file_name()))
+                            .collect::<std::io::Result<Vec<_>>>(),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            Ok(Vec::new())
+                        }
+                        Err(error) => Err(error),
+                    }
+                    .map_err(|error| {
+                        format!(
+                            "Inspect startup resource directory {}: {error}",
+                            directory.display()
+                        )
+                    })?;
+                    entry.insert(names)
                 }
-            }
-            for entry in fs::read_dir(&directory).map_err(|error| {
-                format!(
-                    "Inspect startup resource directory {}: {error}",
-                    directory.display()
-                )
-            })? {
-                let entry = entry.map_err(|error| {
-                    format!(
-                        "Inspect startup resource directory {}: {error}",
-                        directory.display()
-                    )
-                })?;
-                if entry
-                    .file_name()
-                    .to_string_lossy()
-                    .eq_ignore_ascii_case(segment)
-                {
-                    matching.push(entry.path());
+            };
+            for name in names {
+                if name.eq_ignore_ascii_case(segment) {
+                    matching.push(directory.join(name));
                 }
             }
         }

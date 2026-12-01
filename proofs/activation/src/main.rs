@@ -472,6 +472,26 @@ fn eligibility(root: &Path) -> lua::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        let linked = root.join("linked-resources");
+        let media = linked.join("MeDiA");
+        std::fs::create_dir_all(media.join("nested")).map_err(|error| error.to_string())?;
+        std::os::unix::fs::symlink(&media, media.join("nested/loop"))
+            .map_err(|error| error.to_string())?;
+        let linked_roots = [linked];
+        assert_eq!(
+            activation::assess(&profile, &linked_roots, &[])?,
+            Eligibility::Live {
+                limitations: Vec::new()
+            }
+        );
+        std::os::unix::fs::symlink(&tile_roots[0], media.join("nested/linked-assets"))
+            .map_err(|error| error.to_string())?;
+        assert_eq!(
+            activation::assess(&tile_opt_in, &linked_roots, &[])?,
+            Eligibility::Live {
+                limitations: vec![StartupComponent::TileDefinitions]
+            }
+        );
         let private = root.join("unreadable-startup-resource");
         write(&private, "target/definition.txt", "native fixture")
             .map_err(|error| error.to_string())?;
