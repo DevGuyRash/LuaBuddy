@@ -3,17 +3,55 @@ use super::{Result, invalid};
 use std::ffi::OsString;
 use std::fs;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
-use std::os::windows::fs::MetadataExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use windows_sys::Win32::Foundation::ERROR_SUCCESS;
 use windows_sys::Win32::Globalization::{
     CP_ACP, CP_UTF8, GetACP, WC_NO_BEST_FIT_CHARS, WideCharToMultiByte,
 };
-use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, GetShortPathNameW};
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_INFO, FileIdInfo,
+    GetFileInformationByHandleEx, GetShortPathNameW,
+};
 use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
 
 pub(super) fn reparse(metadata: &fs::Metadata) -> bool {
     metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+/// Compare directory identities without folding names on case-sensitive volumes.
+pub(super) fn same_directory(left: &Path, right: &Path) -> bool {
+    let open = |path| {
+        fs::File::options()
+            .access_mode(0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+    };
+    let (Ok(left), Ok(right)) = (open(left), open(right)) else {
+        return false;
+    };
+    let identity = |file: &fs::File| {
+        let mut info = std::mem::MaybeUninit::<FILE_ID_INFO>::uninit();
+        // SAFETY: both handles remain open, and the buffer matches FileIdInfo.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle() as _,
+                FileIdInfo,
+                info.as_mut_ptr().cast(),
+                size_of::<FILE_ID_INFO>() as u32,
+            )
+        };
+        (ok != 0)
+            .then(|| {
+                // SAFETY: the successful call initialized the complete structure.
+                let info = unsafe { info.assume_init() };
+                (info.VolumeSerialNumber, info.FileId.Identifier)
+            })
+            // Volumes without file IDs report zeros, which would match any directory.
+            .filter(|(volume, id)| *volume != 0 && id.iter().any(|byte| *byte != 0))
+    };
+    identity(&left).is_some_and(|id| Some(id) == identity(&right))
 }
 
 // fs::canonicalize returns a verbatim path. Java properties and external

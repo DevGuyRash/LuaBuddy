@@ -65,8 +65,14 @@ try {
     [void][IO.Directory]::CreateDirectory($newTemplates)
     [IO.File]::WriteAllText((Join-Path $newTemplates 'Fixture.properties'),"id=Fixture`n")
     $null = Invoke-LuaBuddyCli @('package','--runtime',$packageDll,'--profiles-dir',$newTemplates,'--out',$newPackage)
+    $otherSpelling = $dll.Replace('\native\','\NATIVE\')
+    Check ($otherSpelling -cne $dll) 'Fixture did not vary the native directory spelling'
+    $siteJson.vmArgs = @($siteJson.vmArgs | ForEach-Object { if ($_ -ceq $agents[0]) { "-agentpath:$otherSpelling" } else { $_ } })
+    [IO.File]::WriteAllText($site, ($siteJson | ConvertTo-Json -Depth 32))
     $update = Invoke-LuaBuddyCli @('update','--package',$newPackage,'--game-dir',$game)
     Check (($update.runtime -cne $dll) -and ((Hash $update.runtime) -ceq $packageHash)) 'Update did not select distinct package generation'
+    $updatedSite = Get-Content -LiteralPath $site -Raw | ConvertFrom-Json
+    Check (@($updatedSite.vmArgs | Where-Object { $_ -clike '-agentpath:*' }).Count -eq 1) 'Update duplicated the same agent under a different path spelling'
     $null = Invoke-LuaBuddyCli @('rollback','--game-dir',$game)
     Check ((Invoke-LuaBuddyCli @('verify','--game-dir',$game)).runtime -ceq $dll) 'Rollback selected a different DLL'
     $null = Invoke-LuaBuddyCli @('uninstall','--game-dir',$game)

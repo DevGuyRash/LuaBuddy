@@ -389,9 +389,15 @@ pub fn read_each_profile(directory: &Path) -> Result<(Vec<Profile>, Vec<CoreErro
 /// toggling a profile repeatedly does not grow the file.
 pub fn with_enabled(text: &str, enabled: bool) -> String {
     let mut result = String::with_capacity(text.len() + 16);
+    let body = if let Some(body) = text.strip_prefix('\u{feff}') {
+        result.push('\u{feff}');
+        body
+    } else {
+        text
+    };
     let mut continued = false;
     let mut removed = false;
-    for line in text.split_inclusive('\n') {
+    for line in body.split_inclusive('\n') {
         let body = line.trim_end_matches(['\n', '\r']);
         let ends_open = body.chars().rev().take_while(|ch| *ch == '\\').count() % 2 == 1;
         let comment = !continued
@@ -400,7 +406,7 @@ pub fn with_enabled(text: &str, enabled: bool) -> String {
                 .starts_with(['#', '!']);
         let standalone = !continued && !comment && !ends_open;
         let is_enabled = standalone
-            && parse_properties(body)
+            && properties_body(body)
                 .is_ok_and(|values| values.len() == 1 && values.contains_key("enabled"));
         if is_enabled {
             removed = true;
@@ -439,6 +445,10 @@ fn split_list(value: &str) -> Vec<String> {
 }
 
 pub fn parse_properties(text: &str) -> Result<BTreeMap<String, String>, CoreError> {
+    properties_body(text.strip_prefix('\u{feff}').unwrap_or(text))
+}
+
+fn properties_body(text: &str) -> Result<BTreeMap<String, String>, CoreError> {
     let mut values = BTreeMap::new();
     let mut logical = String::new();
     let mut continued = false;

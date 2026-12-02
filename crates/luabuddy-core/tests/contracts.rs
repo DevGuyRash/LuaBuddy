@@ -880,6 +880,9 @@ fn toggling_a_profile_keeps_its_other_lines_and_does_not_grow() {
         text = with_enabled(&with_enabled(&text, false), true);
     }
     assert_eq!(text, original);
+    let signed = "\u{feff}enabled=false\r\nid=Example\r\n";
+    assert!(!Profile::parse("x", signed).unwrap().enabled);
+    assert_eq!(with_enabled(signed, true), "\u{feff}id=Example\r\n");
     // A continued line that merely mentions the key is not removed.
     let continued = "id=Example\nexclude=a.lua;\\\nenabled=false\n";
     let edited = with_enabled(continued, false);
