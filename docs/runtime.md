@@ -38,6 +38,7 @@ A profile is a UTF-8 Java-properties file with one native mod ID. Empty installa
 | `excludeWhen.ModID` | Additional exclusions while that ID is natively active. |
 | `preload` | Native or registered modules required before this profile's sources execute. |
 | `mount` | `false` by default. Opts into publishing common/version file paths through the native virtual filesystem. |
+| `menu` | Unset by default, which takes the bundled template's value, else `false`. Declares that the mod runs on the main menu, so it is brought back there when the game builds the menu from a server's mod list. See [the main menu after a server](#the-main-menu-after-a-server). |
 | `replay` | Opt-in `OnGameBoot`, `OnGameStart`, or `OnLoad` callbacks from this profile's restored source files. |
 | `hook` | A supported compiled Rust integration identifier. Unknown identifiers are refused. A hook's [patch file](#patch-files), when one ships, applies with it. |
 | `patch` | Semicolon-separated [patch files](#patch-files) for this mod, relative to this profile's directory unless absolute. |
@@ -120,6 +121,12 @@ Only opted-in callbacks originating in restored upstream files are replayed. Pro
 Replay does not reproduce event arguments, previous world state, the entire startup lifecycle, or missing server code. Successful source initialization does not establish safe whole-mod reload.
 
 Opt-in mounting exposes loose upstream files with native common/version precedence. It does not register every texture pack, map, animation set, item definition, sandbox page, or server component. It does not change the server's active mod IDs or checksum policy. The interface must distinguish eligible client/shared loading from required native startup, reconnect, or restart.
+
+## The main menu after a server
+
+Leaving a game, the game loads the menu's mods from the player's own list unless it still counts as connected to a server, in which case it loads that server's mod list. It still counts as connected when the connection is already gone as the player leaves, as when a server shuts down and the player chooses to exit to the main menu. A mod that runs on the menu, such as one that rejoins a server, is then missing there until the game restarts. A profile with `menu=true` opts its mod in; a profile without the key takes its bundled template's. When the menu opens with a server's mods and that mod is enabled in LuaBuddy, selected in the game's own mod list (**Start with the game**), available, and not running, LuaBuddy has the game reload the menu with the player's own list. The game does the same itself when the player backs out of a server's spawn screen. The game runs the reload from the menu's next update. The journal records the request as `menu.restore`.
+
+The reload starts as no client, so it never asks again; if the mod still does not load, the journal says so on that menu. Only a menu whose mods were loaded while the game still counted as a client is considered. The menus a normal startup, a voluntary disconnect, or single-player reach, and the reloads for a new game, a continued save, the tutorial, or host settings, load their mods as no client and are left alone, as is the reload that joins a server, which runs as a client. A mod outside the game's own mod list is not brought back, because the menu loads only that list. A request the game has not run yet is withdrawn when a join starts or another Lua environment starts first, so it cannot run out of turn later.
 
 ## Interface and diagnostics
 
