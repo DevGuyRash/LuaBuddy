@@ -39,7 +39,7 @@ These identifiers come from the actual `profiles/*.properties` catalog. Only exp
 | `AutoAll` | `AutoAll` | Native mechanics/pathfinding preloads and startup replay. |
 | `AutoFishing` | None. | Opt-in native file mounting. |
 | `CraftPlanner` | `CraftPlanner` | Optional Neat Crafting order, mounting and boot replay. |
-| `EURY_CRAFTING` | `EURY_CRAFTING` | Restore and apply upstream preferences. |
+| `EURY_CRAFTING` | `EURY_CRAFTING` | Restore and apply upstream preferences; bind cross-save favourites for players created before the mod loaded. |
 | `KADropnLoot` | `KADropnLoot` | Optional NeatUI order and preferences. |
 | `LootSenseQuickStack` | `LootSenseQuickStack` | Restore upstream preferences. |
 | `LootSenseStorage` | `LootSenseStorage` | Startup replay and preferences. |

@@ -1038,7 +1038,7 @@ impl Run<'_> {
         if let Some(hook) = &profile.hook {
             stage(self.session_id, id, "profile-after", None)?;
             steps.time("hook", || {
-                hooks::after(context, hook, !self.startup(), owner)
+                hooks::after(context, hook, !self.startup(), owner, &candidate.sources)
             })?;
             steps.note("hook", json!(hook));
         }

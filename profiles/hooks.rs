@@ -41,6 +41,7 @@ pub fn after(
     id: &str,
     runtime: bool,
     owner: &luabuddy_core::source::Owner,
+    sources: &[luabuddy_core::source::Source],
 ) -> Result<()> {
     if !IDS.contains(&id) {
         return Err(format!("Unknown Rust profile hook {id}"));
@@ -104,6 +105,46 @@ pub fn after(
             let name = context.string("EURY_CRAFTING")?;
             let group = first(context.invoke(&options, "getOptions", &[name])?);
             context.invoke(&group, "apply", &[])?;
+            // The cross-save store binds to a character in its own OnCreatePlayer callback.
+            // The game's player data exists once that event has built the player's interface.
+            if let Some(source) = sources.iter().find(|s| {
+                s.name
+                    .eq_ignore_ascii_case("client/EURY_CRAFTING/CraftingUI/CrossSaveFavourites.lua")
+            }) {
+                let files = [source.filename.to_string_lossy().replace('\\', "/")].into();
+                let callbacks = game::callbacks(context, "OnCreatePlayer", &files)?;
+                if callbacks.is_empty() {
+                    log::warn(
+                        "mod.unexpected",
+                        "Better Crafting registered no OnCreatePlayer callback; cross-save favourites may not bind until reconnect",
+                    )
+                    .about(&owner.id)
+                    .write();
+                }
+                for slot in players(context)? {
+                    let args = std::slice::from_ref(&slot);
+                    if first(context.call_global("getPlayerData", args)?).is_nil() {
+                        continue;
+                    }
+                    let player = first(context.call_global("getSpecificPlayer", args)?);
+                    if !player.is_nil() {
+                        for callback in &callbacks {
+                            // As the game's own dispatch would, a failing callback is
+                            // reported without failing a mod whose code already runs.
+                            if let Err(error) =
+                                context.call(callback, &[slot.clone(), player.clone()])
+                            {
+                                log::warn(
+                                    "mod.unexpected",
+                                    format!("Better Crafting could not bind cross-save favourites: {error}"),
+                                )
+                                .about(&owner.id)
+                                .write();
+                            }
+                        }
+                    }
+                }
+            }
         }
         "CraftPlanner" => {
             let planner = context.global("CraftPlanner")?;
