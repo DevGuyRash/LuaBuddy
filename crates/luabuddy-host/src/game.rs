@@ -629,9 +629,7 @@ fn workshop_items(context: &mut Context<'_, '_>) -> Result<Vec<PathBuf>> {
             let folder = env.get_object_array_element(&array, index)?;
             if !folder.is_null() {
                 let folder = env.auto_local(jni::objects::JString::from(folder));
-                folders.push(PathBuf::from(
-                    env.get_string(&folder)?.to_string_lossy().into_owned(),
-                ));
+                folders.push(PathBuf::from(String::from(env.get_string(&folder)?)));
             }
         }
         Ok(folders)
@@ -847,10 +845,7 @@ pub fn callbacks(
                 .get_field(prototype, "filename", "Ljava/lang/String;")?
                 .l()?;
             if !filename.is_null() {
-                let filename = env
-                    .get_string((&filename).into())?
-                    .to_string_lossy()
-                    .into_owned();
+                let filename = String::from(env.get_string((&filename).into())?);
                 if filenames.contains(&filename) {
                     result.push(Value(Some(env.new_global_ref(callback)?)));
                 }
@@ -882,6 +877,17 @@ pub fn callback_registered(
     event: &str,
     callback: &Value,
 ) -> Result<bool> {
+    callback_pending(context, event, callback, &[])
+}
+
+/// Remove deletes the first matching registration. If only some copies
+/// survived, replay the corresponding suffix of the snapshot.
+pub fn callback_pending(
+    context: &mut Context<'_, '_>,
+    event: &str,
+    callback: &Value,
+    later: &[Value],
+) -> Result<bool> {
     context.jni(|env| {
         let name = env.new_string(event)?;
         let event = env
@@ -895,6 +901,23 @@ pub fn callback_registered(
         let list = env
             .get_field(event, "callbacks", "Ljava/util/ArrayList;")?
             .l()?;
+        let mut needed = 1;
+        for other in later {
+            if env.is_same_object(other.object(), callback.object())? {
+                needed += 1;
+            }
+        }
+        if needed > 1 {
+            let count = env
+                .call_static_method(
+                    "java/util/Collections",
+                    "frequency",
+                    "(Ljava/util/Collection;Ljava/lang/Object;)I",
+                    &[JValue::Object(&list), JValue::Object(callback.object())],
+                )?
+                .i()?;
+            return Ok(count >= needed);
+        }
         env.call_method(
             list,
             "contains",
@@ -935,17 +958,16 @@ pub fn remove_callbacks(
         let all = context.global("Events")?;
         let event = context.get(&all, &name)?;
         let remove = context.get(&event, "Remove")?;
+        for callback in &owned {
+            context.call(&remove, std::slice::from_ref(callback))?;
+            removed += 1;
+        }
         for callback in owned {
-            if !callback_registered(context, &name, &callback)? {
-                continue;
-            }
-            context.call(&remove, std::slice::from_ref(&callback))?;
             if callback_registered(context, &name, &callback)? {
                 return Err(format!(
                     "Native removal did not remove owned callback from {name}; reconnect before retrying"
                 ));
             }
-            removed += 1;
         }
     }
     Ok(removed)
@@ -990,8 +1012,8 @@ pub fn translation_classes(env: &mut jni::JNIEnv<'_>) -> bool {
                     let translator = env.find_class("zombie/core/Translator")?;
                     let languages = env.find_class("zombie/core/Languages")?;
                     Ok::<_, jni::errors::Error>([
-                        env.new_global_ref(translator)?,
-                        env.new_global_ref(languages)?,
+                        crate::lua::global(env, translator)?,
+                        crate::lua::global(env, languages)?,
                     ])
                 })
                 .ok();
@@ -1028,7 +1050,7 @@ fn languages(env: &mut jni::JNIEnv<'_>) -> jni::errors::Result<Vec<jni::objects:
         .get_static_field(&manager_class, "instance", "Lzombie/core/Languages;")?
         .l()?;
     while !language.is_null() && !same_as_any(env, &languages, &language)? {
-        languages.push(env.new_global_ref(&language)?);
+        languages.push(crate::lua::global(env, &language)?);
         let base = env
             .call_method(&language, "base", "()Ljava/lang/String;", &[])?
             .l()?;
@@ -1050,7 +1072,7 @@ fn languages(env: &mut jni::JNIEnv<'_>) -> jni::errors::Result<Vec<jni::objects:
         )?
         .l()?;
     if !same_as_any(env, &languages, &fallback)? {
-        languages.push(env.new_global_ref(fallback)?);
+        languages.push(crate::lua::global(env, fallback)?);
     }
     Ok(languages)
 }
@@ -1104,7 +1126,7 @@ fn read_translations(
                     Ok(())
                 })?;
             }
-            prepared.push((env.new_global_ref(section)?, env.new_global_ref(merged)?));
+            prepared.push((crate::lua::global(env, section)?, crate::lua::global(env, merged)?));
             Ok(())
         })?;
     }

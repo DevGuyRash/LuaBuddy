@@ -284,6 +284,8 @@ pub fn run(env: &mut JNIEnv<'_>, fixture: &Fixture) -> Result<()> {
         ("lifecycle guards", lifecycle_guards),
         ("runtime rejection", runtime_rejection),
         ("replay ordering", replay_ordering),
+        ("reload inside native OnLoad", reload_during_load),
+        ("duplicate scoped registrations", duplicate_replay),
         ("cycles and failures", cycles_and_failures),
         ("dependency and configuration failures", dependency_errors),
         ("native ordering", native_ordering),
@@ -300,6 +302,8 @@ pub fn run(env: &mut JNIEnv<'_>, fixture: &Fixture) -> Result<()> {
             profile_scan_order,
         ),
         ("server isolation", server_isolation),
+        ("abandoned join", abandoned_join),
+        ("language change during preload", preload_language),
         ("compiled ahead and patched sources", compiled_ahead),
     ];
     let groups = checks.len();
@@ -324,7 +328,7 @@ pub fn run(env: &mut JNIEnv<'_>, fixture: &Fixture) -> Result<()> {
 
 fn cooperative_source(version: i32) -> String {
     format!(
-        "local object = {{ version = {version}, ticks = 0 }}; Coop = object; coopRuns = (coopRuns or 0) + 1; Events.OnTick.Add(function() object.ticks = object.ticks + 1 end); object.cleanup = function(context) cleanupAttempts = (cleanupAttempts or 0) + 1; assert(context.id == 'Coop'); assert(context.runtime == {}, 'original activation runtime'); assert(context.operation == '{}', 'original activation operation'); assert(context.state == LuaBuddy and context.active.Coop); if cleanupMode == 'refuse' then return false, 'busy fixture' end; if cleanupMode == 'throw' then error('cleanup fixture failed') end; if cleanupMode == 'nil' then return nil end; cleanupCalls = (cleanupCalls or 0) + 1; lastCleanupContext = context; Coop = nil; return true end; return object",
+        "local object = {{ version = {version}, ticks = 0 }}; Coop = object; coopRuns = (coopRuns or 0) + 1; local tick = function() object.ticks = object.ticks + 1 end; Events.OnTick.Add(tick); Events.OnTick.Add(tick); object.cleanup = function(context) cleanupAttempts = (cleanupAttempts or 0) + 1; assert(context.id == 'Coop'); assert(context.runtime == {}, 'original activation runtime'); assert(context.operation == '{}', 'original activation operation'); assert(context.state == LuaBuddy and context.active.Coop); if cleanupMode == 'bare' then return false end; if cleanupMode == 'refuse' then return false, 'busy fixture' end; if cleanupMode == 'throw' then error('cleanup fixture failed') end; if cleanupMode == 'nil' then return nil end; cleanupCalls = (cleanupCalls or 0) + 1; lastCleanupContext = context; Coop = nil; return true end; return object",
         if version == 1 { "false" } else { "true" },
         if version == 1 { "startup" } else { "reload" }
     )
@@ -347,7 +351,7 @@ fn cooperative_reload(env: &mut JNIEnv<'_>, fixture: &Fixture) -> Result<()> {
     trigger(&mut context, "OnTick")?;
     lua(
         &mut context,
-        "assert(oldCoop.ticks == 1 and foreignTicks == 1)",
+        "assert(oldCoop.ticks == 2 and foreignTicks == 1)",
     )?;
     fixture.module("Coop", "shared/Coop.lua", &cooperative_source(2))?;
     let (ok, reason) = reload(&mut context, "Coop")?;
@@ -363,7 +367,7 @@ fn cooperative_reload(env: &mut JNIEnv<'_>, fixture: &Fixture) -> Result<()> {
     trigger(&mut context, "OnTick")?;
     lua(
         &mut context,
-        "assert(oldCoop.ticks == 1 and Coop.ticks == 1 and foreignTicks == 2, 'owned callbacks must be replaced while foreign callbacks remain'); cleanupMode = 'refuse'; savedCoop = Coop",
+        "assert(oldCoop.ticks == 2 and Coop.ticks == 2 and foreignTicks == 2, 'owned callbacks must be replaced while foreign callbacks remain'); cleanupMode = 'refuse'; savedCoop = Coop",
     )?;
     fixture.module("Coop", "shared/Coop.lua", &cooperative_source(3))?;
     fixture.profile("Coop", "cleanup=Coop.cleanup\nreplay=OnLoad\n")?;
@@ -413,6 +417,12 @@ fn cooperative_reload(env: &mut JNIEnv<'_>, fixture: &Fixture) -> Result<()> {
         &mut context,
         "assert(Coop.version == 3 and coopRuns == 3 and cleanupCalls == 2 and cleanupAttempts == 3); assert(lastCleanupContext.runtime == true and lastCleanupContext.operation == 'reload')",
     )?;
+    lua(&mut context, "cleanupMode = 'bare'")?;
+    let (ok, reason) = reload(&mut context, "Coop")?;
+    if ok || !reason.contains("Finish the current action first") {
+        return Err(format!("Bare false cleanup lost its refusal: {reason}"));
+    }
+    lua(&mut context, "cleanupMode = nil")?;
     fixture.module(
         "CoopDependent",
         "client/CoopDependent.lua",
@@ -431,7 +441,7 @@ fn cooperative_reload(env: &mut JNIEnv<'_>, fixture: &Fixture) -> Result<()> {
     }
     lua(
         &mut context,
-        "assert(Coop.version == 3 and coopRuns == 3 and cleanupAttempts == 3 and coopDependentRuns == 1)",
+        "assert(Coop.version == 3 and coopRuns == 3 and cleanupAttempts == 4 and coopDependentRuns == 1)",
     )?;
     println!(
         "PASS cooperative reload, exact original cleanup context, scoped callback removal, foreign callback preservation, refusal, compile-before-cleanup and active-dependent rejection"
@@ -489,6 +499,7 @@ fn replay_failure(env: &mut JNIEnv<'_>, fixture: &Fixture) -> Result<()> {
     let mut context = fresh(env)?;
     trigger(&mut context, "OnGameStart")?;
     fixture.module("ReplayBase", "client/ReplayBase.lua", "replayBaseRuns = (replayBaseRuns or 0) + 1; Events.OnGameStart.Add(function() error('scoped replay failed') end)")?;
+    fixture.module("ReplayBase", "client/ZSkipped.lua", "Events.OnGameStart.Add(function() skippedReplayRan = true end)")?;
     fixture.module(
         "ReplayDependent",
         "client/ReplayDependent.lua",
@@ -522,7 +533,11 @@ fn replay_failure(env: &mut JNIEnv<'_>, fixture: &Fixture) -> Result<()> {
         &mut context,
         "assert(LuaBuddy.mods.ReplayBase:find('failed:', 1, true) == 1, 'replay owner must fail'); assert(LuaBuddy.mods.ReplayDependent:find('failed:', 1, true) == 1, 'replay dependent must fail'); assert(LuaBuddy.mods.ReplayTransitive:find('failed:', 1, true) == 1, 'transitive replay dependent must fail'); assert(not dependentReplayRan and not transitiveReplayRan, 'dependent replay ran after required callback failed'); assert(LuaBuddy.mods.ReplayUnrelated == 'loaded'); assert(replayBaseRuns == 1 and replayDependentRuns == 1 and replayUnrelatedRuns == 1); assert(nativeStarts == 1)",
     )?;
-    println!("PASS scoped replay owner/dependent failure attribution and unrelated continuation");
+    let source = report(fixture)?["mods"]["ReplayBase"]["source"].clone();
+    if !source.as_str().is_some_and(|p| p.ends_with("/ReplayBase.lua")) {
+        return Err(format!("Replay failure attributed to {source}"));
+    }
+    println!("PASS scoped replay failure source, dependent attribution and unrelated continuation");
     fixture.snapshot("replay-failure")?;
     Ok(())
 }
@@ -640,7 +655,7 @@ fn baseline(env: &mut JNIEnv<'_>, fixture: &Fixture) -> Result<()> {
         "shared/Fixture/Closure.lua",
         "return function() return 9 end",
     )?;
-    fixture.module("Consumer", "client/Fixture/Consumer.lua", "assert(libraryReady, 'native required order'); assert(require('Fixture/Library').number == 41); consumerRuns = (consumerRuns or 0) + 1; lateImport = function() return require('Fixture/Overlay.lua') end; makeNested = function() return function() return 9 end end; nestedCallback = makeNested(); assert(require('native-fixture') == nativeMarker)")?;
+    fixture.module("Consumer", "client/Fixture/Consumer🦊.lua", "assert(libraryReady, 'native required order'); assert(require('Fixture/Library').number == 41); consumerRuns = (consumerRuns or 0) + 1; lateImport = function() return require('Fixture/Overlay.lua') end; makeNested = function() return function() return 9 end end; nestedCallback = makeNested(); assert(require('native-fixture') == nativeMarker)")?;
     fixture.write(
         "mods/Consumer/42/mod.info",
         "name=Consumer\nid=Consumer\nrequire=Library\nversionMin=42.0\n",
@@ -670,25 +685,18 @@ fn baseline(env: &mut JNIEnv<'_>, fixture: &Fixture) -> Result<()> {
     }
     for name in ["lateImport", "makeNested", "nestedCallback"] {
         let closure = context.global(name)?;
-        let filename = context.jni(|env| {
+        let (filename, file) = context.jni(|env| {
             let prototype = env
-                .get_field(
-                    closure.object(),
-                    "prototype",
-                    "Lse/krka/kahlua/vm/Prototype;",
-                )?
+                .get_field(closure.object(), "prototype", "Lse/krka/kahlua/vm/Prototype;")?
                 .l()?;
-            let filename = env
-                .get_field(prototype, "filename", "Ljava/lang/String;")?
-                .l()?;
-            Value::retain(env, filename)
+            let mut field = |name| -> jni::errors::Result<String> {
+                let text = env.get_field(&prototype, name, "Ljava/lang/String;")?.l()?;
+                Ok(env.get_string(&jni::objects::JString::from(text))?.into())
+            };
+            Ok((field("filename")?, field("file")?))
         })?;
-        if context.text(&filename)?
-            != fixture
-                .root
-                .join("mods/Consumer/42/media/lua/client/Fixture/Consumer.lua")
-                .to_string_lossy()
-        {
+        let expected = fixture.root.join("mods/Consumer/42/media/lua/client/Fixture/Consumer🦊.lua");
+        if file != "Consumer🦊.lua" || filename != expected.to_string_lossy().replace('\\', "/") {
             return Err(format!(
                 "Nested closure {name} lost native source filename metadata"
             ));
@@ -932,7 +940,7 @@ fn replay_ordering(env: &mut JNIEnv<'_>, fixture: &Fixture) -> Result<()> {
     fixture.clear_profiles()?;
     let mut context = fresh(env)?;
     trigger(&mut context, "OnGameStart")?;
-    fixture.module("ReplayOrderA", "client/ReplayOrderA.lua", "local removed = function() removedCallbackRan = true end; Events.OnGameStart.Add(function() assert(orderBReady, 'startup replay preceded later client phase'); replaySequence = (replaySequence or '') .. 'start'; Events.OnGameStart.Remove(removed) end); Events.OnGameStart.Add(removed); Events.OnLoad.Add(function() assert(replaySequence == 'start'); replaySequence = replaySequence .. ',load' end); Events.OnGameBoot.Add(function() bootSawClient = orderBReady == true end)")?;
+    fixture.module("ReplayOrderA", "client/ReplayOrderA.lua", "local removed = function() removedCallbackRan = true end; Events.OnGameStart.Add(function() assert(orderBReady, 'startup replay preceded later client phase'); assert(savedGroup == 'boot group'); replaySequence = (replaySequence or '') .. 'start'; Events.OnGameStart.Remove(removed) end); Events.OnGameStart.Add(removed); Events.OnLoad.Add(function() assert(replaySequence == 'start'); replaySequence = replaySequence .. ',load' end); Events.OnGameBoot.Add(function() bootSawClient = orderBReady == true; PZAPI.ModOptions.Data[1] = 'boot group' end)")?;
     fixture.module(
         "ReplayOrderB",
         "client/ReplayOrderB.lua",
@@ -943,6 +951,7 @@ fn replay_ordering(env: &mut JNIEnv<'_>, fixture: &Fixture) -> Result<()> {
         "replay=OnGameBoot;OnGameStart;OnLoad\nbefore=ReplayOrderB\n",
     )?;
     fixture.profile("ReplayOrderB", "")?;
+    lua(&mut context, "PZAPI = { ModOptions = { Data = {}, load = function(self) savedGroup = self.Data[1] end } }")?;
     let (ok, reason) = refresh(&mut context)?;
     if !ok {
         return Err(format!("Ordered scoped replay failed: {reason}"));
@@ -954,6 +963,41 @@ fn replay_ordering(env: &mut JNIEnv<'_>, fixture: &Fixture) -> Result<()> {
     println!(
         "PASS scoped boot/start/load ordering, all-client completion and removed-callback snapshot isolation"
     );
+    fixture.clear_profiles()?;
+    let mut context = fresh(env)?;
+    trigger(&mut context, "OnGameStart")?;
+    fixture.module("DuringLoad", "client/DuringLoad.lua", "Events.OnLoad.Add(function() loadCount = (loadCount or 0) + 1 end)")?;
+    fixture.profile("DuringLoad", "replay=OnLoad\n")?;
+    lua(&mut context, "Events.OnLoad.Add(function() loadOK, loadReason = LuaBuddy.refresh() end)")?;
+    trigger(&mut context, "OnLoad")?;
+    lua(&mut context, "assert(loadOK, loadReason); assert(loadCount == 1, 'OnLoad deliveries: ' .. tostring(loadCount))")?;
+    Ok(())
+}
+
+fn reload_during_load(env: &mut JNIEnv<'_>, fixture: &Fixture) -> Result<()> {
+    fixture.clear_profiles()?;
+    fixture.module("InLoad", "client/InLoad.lua", "runs = (runs or 0) + 1; cleanup = function() cleanups = (cleanups or 0) + 1; return true end; Events.OnLoad.Add(function() deliveries = (deliveries or 0) + 1 end)")?;
+    fixture.profile("InLoad", "cleanup=cleanup\nreplay=OnLoad\n")?;
+    let mut context = fresh(env)?;
+    trigger(&mut context, "OnGameStart")?;
+    lua(&mut context, "Events.OnLoad.Add(function() ok, why = LuaBuddy.reload('InLoad') end); Events.OnLoad.Add(function() foreignLoad = true end)")?;
+    trigger(&mut context, "OnLoad")?;
+    lua(&mut context, "assert(foreignLoad, 'reload skipped a foreign OnLoad listener'); assert(not ok and why:find('OnLoad') and not cleanups and runs == 1 and deliveries == 1, why)")?;
+    let (ok, reason) = reload(&mut context, "InLoad")?;
+    if !ok { return Err(reason); }
+    lua(&mut context, "assert(runs == 2 and cleanups == 1 and deliveries == 2)")?;
+    Ok(())
+}
+
+fn duplicate_replay(env: &mut JNIEnv<'_>, fixture: &Fixture) -> Result<()> {
+    fixture.clear_profiles()?;
+    let mut context = fresh(env)?;
+    trigger(&mut context, "OnGameStart")?;
+    fixture.module("Duplicate", "client/Duplicate.lua", "local function twice() deliveries = (deliveries or 0) + 1 end; Events.OnGameStart.Add(function() Events.OnGameStart.Remove(twice) end); Events.OnGameStart.Add(twice); Events.OnGameStart.Add(twice)")?;
+    fixture.profile("Duplicate", "replay=OnGameStart\n")?;
+    let (ok, reason) = refresh(&mut context)?;
+    if !ok { return Err(reason); }
+    lua(&mut context, "assert(deliveries == 1, 'surviving registrations: ' .. tostring(deliveries))")?;
     Ok(())
 }
 
@@ -1284,6 +1328,241 @@ fn reused(fixture: &Fixture, id: &str) -> Result<u64> {
         .ok_or_else(|| format!("No mod.prepared entry for {id}"))
 }
 
+fn await_compilation(fixture: &Fixture, before: usize) -> Result<serde_json::Value> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        if let Some(pass) = journal(fixture, "prefetch.compiled")?
+            .into_iter()
+            .nth(before)
+        {
+            return Ok(pass["data"].clone());
+        }
+        if std::time::Instant::now() > deadline {
+            return Err("The joined world's precompile pass did not finish".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+fn boot_and_wait(context: &mut Context<'_, '_>, fixture: &Fixture) -> Result<serde_json::Value> {
+    let before = journal(fixture, "prefetch.compiled")?.len();
+    lua(context, "Events.OnGameBoot.Add(function() end)")?;
+    trigger(context, "OnGameBoot")?;
+    await_compilation(fixture, before)
+}
+
+fn preload_language(env: &mut JNIEnv<'_>, fixture: &Fixture) -> Result<()> {
+    fixture.clear_profiles()?;
+    fixture.module("Localised", "shared/Switch.lua", "assert(Translator.getLanguage():name() == 'DE'); Translator.setLanguage(proofLanguages.FR)")?;
+    fixture.module("Localised", "shared/Read.lua", "atRestore = getText('UI_LuaBuddyProofGreeting'); fallback = getText('UI_LuaBuddyProofFallback')")?;
+    fixture.profile("Localised", "preload=Switch\n")?;
+    for (language, text) in [
+        ("DE", r#"{"UI_LuaBuddyProofGreeting":"Hallo"}"#),
+        ("FR", r#"{"UI_LuaBuddyProofGreeting":"Bonjour"}"#),
+        ("EN", r#"{"UI_LuaBuddyProofFallback":"English fallback"}"#),
+    ] {
+        fixture.write(
+            &format!("mods/Localised/42/media/lua/shared/Translate/{language}/UI.json"),
+            text,
+        )?;
+    }
+    let mut context = fresh(env)?;
+    lua(
+        &mut context,
+        r#"
+        originalLanguage = Translator.getLanguage()
+        proofLanguages = {}
+        local available = Translator.getAvailableLanguage()
+        for i = 0, available:size() - 1 do
+            local language = available:get(i)
+            proofLanguages[language:name()] = language
+        end
+        assert(proofLanguages.DE and proofLanguages.FR)
+        Translator.setLanguage(proofLanguages.DE)
+    "#,
+    )?;
+    let result: Result<()> = (|| {
+        boot_and_wait(&mut context, fixture)?;
+        trigger(&mut context, "OnGameStart")?;
+        lua(
+            &mut context,
+            "assert(LuaBuddy.mods.Localised == 'loaded', LuaBuddy.mods.Localised); assert(Translator.getLanguage():name() == 'FR'); assert(atRestore == 'Bonjour', tostring(atRestore)); assert(fallback == 'English fallback', tostring(fallback))",
+        )?;
+        if reused(fixture, "Localised")? != 2 {
+            return Err(
+                "Expected both unchanged language fixture scripts to be compiled ahead".into(),
+            );
+        }
+        Ok(())
+    })();
+    lua(&mut context, "Translator.setLanguage(originalLanguage)")?;
+    result?;
+    println!(
+        "PASS preload switched DE to FR, restored shared code saw Bonjour and the EN fallback"
+    );
+    Ok(())
+}
+
+/// The game's lexer consults its synchronized keyword table for every identifier.
+/// Holding that monitor lets the proof enter the menu during a real compiler call.
+fn abandoned_join(env: &mut JNIEnv<'_>, fixture: &Fixture) -> Result<()> {
+    fixture.clear_profiles()?;
+    fixture.module(
+        "Interrupted",
+        "shared/Ready.lua",
+        "readyRuns = (readyRuns or 0) + 1",
+    )?;
+    fixture.profile("Interrupted", "")?;
+    let mut context = fresh(env)?;
+    let seed = boot_and_wait(&mut context, fixture)?;
+    let workers = seed["threads"].as_u64().ok_or("Missing worker count")?;
+    if seed["compiled"] != 1 || !(1..9).contains(&workers) {
+        return Err(format!(
+            "Expected a cached seed and room for queued work: {seed}"
+        ));
+    }
+    trigger(&mut context, "OnGameStart")?;
+    lua(&mut context, "assert(readyRuns == 1)")?;
+
+    // More files than daemon workers leaves some work queued at cancellation.
+    for i in 1..=9 {
+        fixture.module(
+            "Interrupted",
+            &format!("shared/File{i}.lua"),
+            &format!("seen = seen or {{}}; assert(not seen[{i}]); seen[{i}] = true"),
+        )?;
+    }
+    let before = journal(fixture, "prefetch.compiled")?.len();
+    let mut context = fresh(env)?;
+    lua(
+        &mut context,
+        "Events.OnGameBoot.Add(function() end); Events.OnMainMenuEnter.Add(function() end)",
+    )?;
+    let keywords = context.jni(|env| {
+        let table = env
+            .get_static_field(
+                "org/luaj/kahluafork/compiler/LexState",
+                "RESERVED",
+                "Ljava/util/Hashtable;",
+            )?
+            .l()?;
+        env.new_global_ref(table)
+    })?;
+    let guard = context
+        .env
+        .lock_obj(keywords.as_obj())
+        .map_err(|e| e.to_string())?;
+    trigger(&mut context, "OnGameBoot")?;
+    wait_for_blocked_lexers(&mut context, &keywords, workers)?;
+    // MainScreenState clears the client flag before it raises this event.
+    set_client(context.env, false)?;
+    trigger(&mut context, "OnMainMenuEnter")?;
+    set_client(context.env, true)?;
+    // Boot the next join before the abandoned pass can finish.
+    let mut context = fresh(env)?;
+    lua(&mut context, "Events.OnGameBoot.Add(function() end)")?;
+    trigger(&mut context, "OnGameBoot")?;
+    // The old workers still own their claims when the new pass scans the cache.
+    wait_for_blocked_lexers(&mut context, &keywords, workers + 1)?;
+    drop(guard);
+    let first = await_compilation(fixture, before)?;
+    let second = await_compilation(fixture, before + 1)?;
+    let (pass, next) = if first["compiled"] == 10 {
+        (second, first)
+    } else {
+        (first, second)
+    };
+    let completed = pass["compiled"].as_u64().ok_or("Missing compiler count")?;
+    if pass["compiledBefore"] != 0 || completed != workers || pass["failed"] != 10 - completed {
+        return Err(format!(
+            "Abandoned join did not stop with work queued: {pass}"
+        ));
+    }
+    if next["compiledBefore"] != 0 || next["compiled"] != 10 {
+        return Err(format!(
+            "Next join did not compile all ten sources afresh: {next}"
+        ));
+    }
+    trigger(&mut context, "OnGameStart")?;
+    lua(
+        &mut context,
+        "assert(LuaBuddy.mods.Interrupted == 'loaded'); assert(readyRuns == 1); for i = 1, 9 do assert(seen[i], tostring(i)) end",
+    )?;
+    if reused(fixture, "Interrupted")? != 10 {
+        return Err("Next join did not restore its own ten compilations".into());
+    }
+    println!(
+        "PASS abandoned join finished {completed} in-flight compilations, next join compiled and restored all 10 afresh"
+    );
+    Ok(())
+}
+
+fn wait_for_blocked_lexers(
+    context: &mut Context<'_, '_>,
+    keywords: &jni::objects::GlobalRef,
+    expected: u64,
+) -> Result<()> {
+    let (bean, lock) = context.jni(|env| {
+        let bean = env
+            .call_static_method(
+                "java/lang/management/ManagementFactory",
+                "getThreadMXBean",
+                "()Ljava/lang/management/ThreadMXBean;",
+                &[],
+            )?
+            .l()?;
+        let hash = env
+            .call_static_method(
+                "java/lang/System",
+                "identityHashCode",
+                "(Ljava/lang/Object;)I",
+                &[JValue::Object(keywords.as_obj())],
+            )?
+            .i()?;
+        Ok((
+            env.new_global_ref(bean)?,
+            format!("java.util.Hashtable@{hash:x}"),
+        ))
+    })?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let blocked = context.jni(|env| {
+            let threads = env
+                .call_method(
+                    bean.as_obj(),
+                    "dumpAllThreads",
+                    "(ZZ)[Ljava/lang/management/ThreadInfo;",
+                    &[JValue::Bool(0), JValue::Bool(0)],
+                )?
+                .l()?;
+            let threads = jni::objects::JObjectArray::from(threads);
+            let mut count = 0;
+            for i in 0..env.get_array_length(&threads)? {
+                let found =
+                    env.with_local_frame(4, |env| -> jni::errors::Result<bool> {
+                        let thread = env.get_object_array_element(&threads, i)?;
+                        let name = env
+                            .call_method(thread, "getLockName", "()Ljava/lang/String;", &[])?
+                            .l()?;
+                        Ok(!name.is_null()
+                            && env.get_string((&name).into())?.to_string_lossy() == lock)
+                    })?;
+                count += u64::from(found);
+            }
+            Ok(count)
+        })?;
+        if blocked >= expected {
+            return Ok(());
+        }
+        if std::time::Instant::now() > deadline {
+            return Err(format!(
+                "Expected {expected} workers at the lexer monitor, observed {blocked}"
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
 /// Sources compiled while the world loads must never outlive their text, and
 /// patched sources must behave as documented whichever thread compiled them.
 fn compiled_ahead(env: &mut JNIEnv<'_>, fixture: &Fixture) -> Result<()> {
@@ -1306,17 +1585,13 @@ fn compiled_ahead(env: &mut JNIEnv<'_>, fixture: &Fixture) -> Result<()> {
     )?;
     fixture.profile("Ahead", "")?;
     fixture.profile("Mended", "patch=Mended.patch\n")?;
-    let compiled_before = journal(fixture, "prefetch.compiled")?.len();
     let mut context = fresh(env)?;
-    lua(&mut context, "Events.OnGameBoot.Add(function() end)")?;
-    trigger(&mut context, "OnGameBoot")?;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    while journal(fixture, "prefetch.compiled")?.len() == compiled_before {
-        if std::time::Instant::now() > deadline {
-            return Err("The joined world's boot did not compile the selected sources".into());
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
+    boot_and_wait(&mut context, fixture)?;
+    // ConnectToServerState calls Core.ResetLua("client", "ConnectedToServer"),
+    // which raises this menu event in the joining client right after boot; only
+    // MainScreenState clears the client flag first, and that event releases.
+    lua(&mut context, "Events.OnMainMenuEnter.Add(function() end)")?;
+    trigger(&mut context, "OnMainMenuEnter")?;
     // An edit after the world started loading must still be what runs.
     fixture.module("Ahead", "client/Ahead/Value.lua", "aheadValue = 2")?;
     trigger(&mut context, "OnGameStart")?;
@@ -1353,6 +1628,13 @@ fn compiled_ahead(env: &mut JNIEnv<'_>, fixture: &Fixture) -> Result<()> {
     if reused(fixture, "Ahead")? != 2 || reused(fixture, "Mended")? != 2 {
         return Err("A reconnect did not reuse the earlier compilations".into());
     }
+    fixture.module("Ahead", "client/Ahead/Value.lua", "aheadValue = 1")?;
+    let mut context = fresh(env)?;
+    trigger(&mut context, "OnGameStart")?;
+    if reused(fixture, "Ahead")? != 1 {
+        return Err("The cache still held a superseded revision after reconnect".into());
+    }
+    fixture.module("Ahead", "client/Ahead/Value.lua", "aheadValue = 2")?;
     // While the game's event rewriting is on, as it stays after one of the game's
     // own reloads fails to compile, nothing compiled off the game's thread is
     // bound. A mod added at run time shows which path compiled it.
@@ -1386,10 +1668,13 @@ fn compiled_ahead(env: &mut JNIEnv<'_>, fixture: &Fixture) -> Result<()> {
         ));
     }
     println!("PASS while the game's event rewriting is on, sources compile on the game's thread");
-    // Entering the menu releases them too, whatever the client flag still says.
+    // Entering the menu releases them too, as MainScreenState does: it clears the
+    // client flag before its event.
+    set_client(env, false)?;
     let mut context = fresh(env)?;
     lua(&mut context, "Events.OnMainMenuEnter.Add(function() end)")?;
     trigger(&mut context, "OnMainMenuEnter")?;
+    set_client(context.env, true)?;
     let mut context = fresh(env)?;
     trigger(&mut context, "OnGameStart")?;
     lua(&mut context, "assert(aheadValue == 2 and mendedTip == 'patched')")?;
@@ -1408,6 +1693,14 @@ fn compiled_ahead(env: &mut JNIEnv<'_>, fixture: &Fixture) -> Result<()> {
     if reused(fixture, "Ahead")? != 0 || reused(fixture, "Mended")? != 0 {
         return Err("Compilations outlived a return to the menu".into());
     }
+    fixture.clear_profiles()?;
+    fixture.module("LanguageSwitch", "client/Ready.lua", "languageReady = true")?;
+    fixture.write("mods/LanguageSwitch/42/media/lua/shared/Translate/DE/UI.json", "{")?;
+    fixture.profile("LanguageSwitch", "preload=native-fixture")?;
+    let mut context = fresh(env)?;
+    lua(&mut context, "local langs = Translator.getAvailableLanguage(); for i = 0, langs:size() - 1 do local lang = langs:get(i); if lang:name() == 'DE' then Translator.setLanguage(lang); break end end; assert(Translator.getLanguage():name() == 'DE'); require = function() Translator.setLanguage(Translator.getDefaultLanguage()); return true end")?;
+    trigger(&mut context, "OnGameStart")?;
+    lua(&mut context, "assert(languageReady and LuaBuddy.mods.LanguageSwitch == 'loaded', LuaBuddy.mods.LanguageSwitch)")?;
     println!("PASS compilations are reused within a process and released at the menu");
     Ok(())
 }

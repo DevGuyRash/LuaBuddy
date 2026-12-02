@@ -75,7 +75,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok_or("Provide the installed game directory")?
         .canonicalize()?;
     let fixture_path =
-        std::env::temp_dir().join(format!("luabuddy-metadata-proof-{}", std::process::id()));
+        std::env::temp_dir().join(format!("luabuddy-metadata-proof-🧭-{}", std::process::id()));
     let fixture = Fixture::create(fixture_path)?;
     std::fs::create_dir(fixture.0.join("home"))?;
     std::fs::create_dir(fixture.0.join("cache"))?;

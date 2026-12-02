@@ -74,7 +74,7 @@ fn handles(env: &mut JNIEnv<'_>) -> Option<&'static Handles> {
 fn resolve(env: &mut JNIEnv<'_>) -> jni::errors::Result<Handles> {
     let class = |env: &mut JNIEnv<'_>, name: &str| -> jni::errors::Result<GlobalRef> {
         let class = env.find_class(name)?;
-        env.new_global_ref(class)
+        global(env, class)
     };
     let manager = class(env, "zombie/Lua/LuaManager")?;
     let table = class(env, "se/krka/kahlua/vm/KahluaTable")?;
@@ -89,7 +89,7 @@ fn resolve(env: &mut JNIEnv<'_>) -> jni::errors::Result<Handles> {
         let value = env
             .get_static_field(as_class(&boolean), name, "Ljava/lang/Boolean;")?
             .l()?;
-        env.new_global_ref(value)
+        global(env, value)
     };
     let yes = constant(env, "TRUE")?;
     let no = constant(env, "FALSE")?;
@@ -145,6 +145,18 @@ fn resolve(env: &mut JNIEnv<'_>) -> jni::errors::Result<Handles> {
     })
 }
 
+/// Retain a required object. JNI may return null on allocation failure.
+pub fn global<'local>(
+    env: &JNIEnv<'_>,
+    object: impl AsRef<JObject<'local>>,
+) -> jni::errors::Result<GlobalRef> {
+    let reference = env.new_global_ref(object)?;
+    if reference.as_obj().is_null() {
+        return Err(jni::errors::Error::NullPtr("NewGlobalRef"));
+    }
+    Ok(reference)
+}
+
 fn as_class(reference: &GlobalRef) -> &JClass<'static> {
     reference.as_obj().into()
 }
@@ -165,13 +177,13 @@ pub fn failure(env: &mut JNIEnv<'_>, error: jni::errors::Error) -> String {
         && let Ok(cause) = env.exception_occurred()
     {
         let _ = env.exception_clear();
-        if let Ok(text) = env
-            .call_method(&cause, "toString", "()Ljava/lang/String;", &[])
-            .and_then(|v| v.l())
-            && let Ok(text) = env.get_string(&JString::from(text))
-        {
-            // The cause says what happened; that something was thrown does not.
-            let text = text.to_string_lossy();
+        let cause = env.auto_local(cause);
+        if let Ok(text) = env.with_local_frame(8, |env| -> jni::errors::Result<String> {
+            let text = env
+                .call_method(&*cause, "toString", "()Ljava/lang/String;", &[])?
+                .l()?;
+            Ok(env.get_string(&JString::from(text))?.into())
+        }) {
             detail = text
                 .strip_prefix("se.krka.kahlua.vm.KahluaException: ")
                 .unwrap_or(&text)
@@ -200,8 +212,7 @@ impl Value {
         if object.is_null() {
             Ok(Self::default())
         } else {
-            env.new_global_ref(object)
-                .map(|reference| Self(Some(reference)))
+            global(env, object).map(|reference| Self(Some(reference)))
         }
     }
 
@@ -365,11 +376,7 @@ impl<'a, 'vm> Context<'a, 'vm> {
             let object = env
                 .call_method(value.object(), "toString", "()Ljava/lang/String;", &[])?
                 .l()?;
-            let text = env
-                .get_string(&JString::from(object))?
-                .to_string_lossy()
-                .into_owned();
-            Ok(text)
+            Ok(env.get_string(&JString::from(object))?.into())
         })
     }
 
@@ -745,7 +752,7 @@ pub fn source_metadata(
     prototype: &JObject<'_>,
     filename: &JString<'_>,
 ) -> jni::errors::Result<()> {
-    let path = env.get_string(filename)?.to_string_lossy().into_owned();
+    let path: String = env.get_string(filename)?.into();
     let file = env.new_string(path.rsplit('/').next().unwrap_or(&path))?;
     let class = env.get_object_class(prototype)?;
     let fields = PrototypeFields {

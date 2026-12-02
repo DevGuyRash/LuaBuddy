@@ -13,11 +13,26 @@ use serde_json::json;
 use std::{
     fs,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{Mutex, PoisonError},
     time::Instant,
 };
 
-static RUNNING: AtomicBool = AtomicBool::new(false);
+/// The cache generation whose pass is running. A pass that outlives a release
+/// of the cache, as one from an abandoned join does, must not stop the next
+/// world from reading and compiling ahead.
+static RUNNING: Mutex<Option<u64>> = Mutex::new(None);
+
+/// Marks its generation's pass as finished, however the pass ends.
+struct Pass(u64);
+
+impl Drop for Pass {
+    fn drop(&mut self) {
+        let mut running = RUNNING.lock().unwrap_or_else(PoisonError::into_inner);
+        if *running == Some(self.0) {
+            *running = None;
+        }
+    }
+}
 
 /// Failing to read ahead changes nothing but the time loading takes.
 pub fn start(context: &mut Context<'_, '_>) {
@@ -28,9 +43,14 @@ pub fn start(context: &mut Context<'_, '_>) {
     if !client {
         crate::compile::clear();
     }
-    if RUNNING.load(Ordering::Relaxed) {
+    let since = crate::compile::generation();
+    let mut running = RUNNING.lock().unwrap_or_else(PoisonError::into_inner);
+    if *running == Some(since) {
         return;
     }
+    *running = Some(since);
+    drop(running);
+    let pass = Pass(since);
     let mut profiles = match selections::configured(context) {
         Ok(profiles) => profiles,
         Err(error) => return log::debug("prefetch.skipped", error).write(),
@@ -75,28 +95,27 @@ pub fn start(context: &mut Context<'_, '_>) {
                 .map(PathBuf::from);
             (vm, mods, active, templates)
         });
-    if roots.is_empty() || RUNNING.swap(true, Ordering::Relaxed) {
+    if roots.is_empty() {
         return;
     }
     let spawned = std::thread::Builder::new()
         .name("LuaBuddy prefetch".into())
         .spawn(move || {
-            // Whatever happens below, a later world may read ahead again.
-            struct Done;
-            impl Drop for Done {
-                fn drop(&mut self) {
-                    RUNNING.store(false, Ordering::Relaxed);
-                }
-            }
-            let _done = Done;
+            let _pass = pass;
             read_all(&roots);
             if let Some((vm, mods, active, templates)) = compile {
                 let started = Instant::now();
                 let threads = std::thread::available_parallelism()
                     .map_or(1, |count| usize::from(count) / 4)
                     .clamp(1, 4);
-                let done =
-                    crate::runtime::precompile(&vm, &mods, &active, templates.as_deref(), threads);
+                let done = crate::runtime::precompile(
+                    &vm,
+                    &mods,
+                    &active,
+                    templates.as_deref(),
+                    threads,
+                    since,
+                );
                 log::debug(
                     "prefetch.compiled",
                     "Compiled the selected mods' files ahead of loading them",
@@ -112,7 +131,6 @@ pub fn start(context: &mut Context<'_, '_>) {
             }
         });
     if let Err(error) = spawned {
-        RUNNING.store(false, Ordering::Relaxed);
         log::debug("prefetch.skipped", error.to_string()).write();
     }
 }
@@ -151,10 +169,12 @@ fn read_tree(directory: &Path, depth: u32, files: &mut u64, bytes: &mut u64) {
                 read_tree(&path, depth + 1, files, bytes);
             }
         } else if depth > 0
-            && let Ok(content) = fs::read(&path)
+            && path.is_file()
+            && let Ok(mut file) = fs::File::open(&path)
+            && let Ok(count) = std::io::copy(&mut file, &mut std::io::sink())
         {
             *files += 1;
-            *bytes += content.len() as u64;
+            *bytes += count;
         }
     }
 }
