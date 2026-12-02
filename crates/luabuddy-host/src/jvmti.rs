@@ -226,9 +226,9 @@ impl Jvmti {
         if name.is_null() {
             return Err("JVMTI returned null class signature".to_owned());
         }
-        // SAFETY: Successful GetClassSignature returns a NUL-terminated JVMTI allocation.
-        let result = unsafe { std::ffi::CStr::from_ptr(name) }
-            .to_string_lossy()
+        // SAFETY: Successful GetClassSignature returns a NUL-terminated JVMTI
+        // allocation in modified UTF-8.
+        let result = std::borrow::Cow::<str>::from(unsafe { jni::strings::JNIStr::from_ptr(name) })
             .into_owned();
         self.deallocate(name.cast())?;
         Ok(result)
