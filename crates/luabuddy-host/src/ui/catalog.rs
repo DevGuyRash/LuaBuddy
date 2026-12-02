@@ -337,10 +337,7 @@ fn read(context: &mut Context<'_, '_>, directory: &str, native: bool) -> Result<
         if poster.is_null() {
             return Ok((compatible, None));
         }
-        let poster = env
-            .get_string(&poster.into())?
-            .to_string_lossy()
-            .into_owned();
+        let poster = String::from(env.get_string(&poster.into())?);
         Ok((compatible, Some(poster)))
     })?;
     let filled = |text: String| (!text.trim().is_empty()).then(|| text.trim().to_owned());
@@ -384,10 +381,8 @@ fn string(context: &mut Context<'_, '_>, object: &Value, method: &str) -> Result
         if value.is_null() {
             return Ok(String::new());
         }
-        Ok(env
-            .get_string(&value.into())?
-            .to_string_lossy()
-            .into_owned())
+        // Decodes the JVM's modified UTF-8, so supplementary characters survive.
+        Ok(String::from(env.get_string(&value.into())?))
     })
 }
 
