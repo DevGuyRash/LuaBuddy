@@ -266,10 +266,7 @@ fn object<'local>(
 fn text(env: &mut JNIEnv<'_>, receiver: &JObject<'_>, method: &str) -> Option<String> {
     let value = object(env, receiver, method, "()Ljava/lang/String;")?;
     clean(env, |env| {
-        Ok(env
-            .get_string(&JString::from(value))?
-            .to_string_lossy()
-            .into_owned())
+        Ok(String::from(env.get_string(&JString::from(value))?))
     })
 }
 
@@ -351,11 +348,7 @@ fn newest_global(context: &mut Context<'_, '_>) -> Result<Option<String>> {
             if !env.is_instance_of(&key, "java/lang/String")? {
                 return Ok(None);
             }
-            Ok(Some(
-                env.get_string(&JString::from(key))?
-                    .to_string_lossy()
-                    .into_owned(),
-            ))
+            Ok(Some(String::from(env.get_string(&JString::from(key))?)))
         })
     })
 }
@@ -387,11 +380,7 @@ fn globals_after(
                     if !env.is_instance_of(&key, "java/lang/String")? {
                         return Ok(None);
                     }
-                    Ok(Some(
-                        env.get_string(&JString::from(key))?
-                            .to_string_lossy()
-                            .into_owned(),
-                    ))
+                    Ok(Some(String::from(env.get_string(&JString::from(key))?)))
                 })
             };
             let mut from = old_size.min(count);
@@ -462,10 +451,7 @@ fn callbacks(context: &mut Context<'_, '_>) -> Result<BTreeMap<String, usize>> {
                     let name = env
                         .get_field_unchecked(&event, name_field, ReturnType::Object)?
                         .l()?;
-                    let name = env
-                        .get_string(&JString::from(name))?
-                        .to_string_lossy()
-                        .into_owned();
+                    let name = String::from(env.get_string(&JString::from(name))?);
                     result.insert(name, size as usize);
                 }
                 Ok(())

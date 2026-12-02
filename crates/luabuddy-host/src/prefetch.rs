@@ -102,7 +102,7 @@ pub fn start(context: &mut Context<'_, '_>) {
         .name("LuaBuddy prefetch".into())
         .spawn(move || {
             let _pass = pass;
-            read_all(&roots);
+            read_all(&roots, since);
             if let Some((vm, mods, active, templates)) = compile {
                 let started = Instant::now();
                 let threads = std::thread::available_parallelism()
@@ -135,10 +135,14 @@ pub fn start(context: &mut Context<'_, '_>) {
     }
 }
 
-fn read_all(roots: &[PathBuf]) {
+fn read_all(roots: &[PathBuf], since: u64) {
     let started = Instant::now();
     let (mut files, mut bytes) = (0_u64, 0_u64);
     for root in roots {
+        // A join abandoned since this pass began needs none of the rest.
+        if crate::compile::generation() != since {
+            break;
+        }
         read_tree(&root.join("media/lua"), 0, &mut files, &mut bytes);
     }
     log::debug(
