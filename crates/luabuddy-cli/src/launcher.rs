@@ -70,9 +70,32 @@ pub(crate) fn property(argument: &str, name: &str) -> bool {
 }
 
 pub(crate) fn owned_agent(game: &Path, argument: &str) -> bool {
-    argument
-        .strip_prefix("-agentpath:")
-        .is_some_and(|path| Path::new(path).starts_with(game.join(INSTALL_DIR).join("native")))
+    let Some(path) = argument.strip_prefix("-agentpath:").map(Path::new) else {
+        return false;
+    };
+    if !path.is_absolute() {
+        return false;
+    }
+    #[cfg(windows)]
+    let Ok(path) = std::path::absolute(path) else {
+        return false;
+    };
+    let native = game.join(INSTALL_DIR).join("native");
+    if path.starts_with(&native) {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        path.ancestors().skip(1).any(|dir| {
+            dir.file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case("native"))
+                && windows::same_directory(dir, &native)
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
 }
 
 /// The Java agent the Python installer, before the native one, loaded LuaBuddy

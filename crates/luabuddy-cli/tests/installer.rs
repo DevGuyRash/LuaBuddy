@@ -575,13 +575,16 @@ fn repair_retains_modified_runtime_and_preserves_user_profiles() {
 #[test]
 fn install_reports_what_happened_to_each_requested_mod() {
     let f = Fixture::new();
-    fs::create_dir_all(f.profile_dir()).unwrap();
-    let off = f.profile_dir().join("Off.properties");
+    let directory = f.root.join("player's $profiles");
+    fs::create_dir_all(&directory).unwrap();
+    let off = directory.join("Off.properties");
     fs::write(&off, "id=Off\nenabled=false\n").unwrap();
-    fs::write(f.profile_dir().join("On.properties"), "id=On\n").unwrap();
+    fs::write(directory.join("On.properties"), "id=On\n").unwrap();
     let result = f.success(
         "install",
         &[
+            "--profiles-dir",
+            directory.to_str().unwrap(),
             "--package",
             f.package.to_str().unwrap(),
             "--mod",
@@ -616,18 +619,28 @@ fn install_reports_what_happened_to_each_requested_mod() {
     // The reported command enables the mod when run as printed.
     let command = result["mods"][1]["enableCommand"].as_str().unwrap();
     #[cfg(unix)]
-    {
-        let path = Path::new(env!("CARGO_BIN_EXE_luabuddy")).parent().unwrap();
-        let output = Command::new("/bin/sh")
-            .args(["-c", command])
-            .env("PATH", path)
-            .env("PZ_GAME_DIR", &f.game)
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{command}: {output:?}");
-        let profiles = luabuddy_core::read_profiles(&f.profile_dir()).unwrap();
-        assert!(profiles.iter().all(|profile| profile.enabled));
-    }
+    let mut shell = {
+        let mut sh = Command::new("/bin/sh");
+        sh.args(["-c", command]).env(
+            "PATH",
+            Path::new(env!("CARGO_BIN_EXE_luabuddy")).parent().unwrap(),
+        );
+        sh
+    };
+    #[cfg(windows)]
+    let mut shell = {
+        let mut ps = Command::new("powershell.exe");
+        ps.args(["-NoProfile", "-NonInteractive", "-Command", command]);
+        ps
+    };
+    let output = shell
+        .current_dir(&f.root)
+        .env("PZ_GAME_DIR", &f.game)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{command}: {output:?}");
+    let profiles = luabuddy_core::read_profiles(&directory).unwrap();
+    assert!(profiles.iter().all(|profile| profile.enabled));
     assert!(command.contains("--mod Off"));
 
     let result = f.command(

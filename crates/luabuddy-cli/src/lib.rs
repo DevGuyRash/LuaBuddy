@@ -53,10 +53,33 @@ fn shell_word(value: &str) -> String {
     {
         value.to_owned()
     } else if cfg!(windows) {
-        format!("\"{value}\"")
+        let mut quoted = String::from("'");
+        for ch in value.chars() {
+            if matches!(ch, '\'' | '‘' | '’' | '‚' | '‛') {
+                quoted.push(ch);
+            }
+            quoted.push(ch);
+        }
+        quoted.push('\'');
+        quoted
     } else {
         format!("'{}'", value.replace('\'', "'\\''"))
     }
+}
+
+fn selection_command(action: &str, directory: &Path, id: &ModId) -> String {
+    #[cfg(windows)]
+    let cli = std::env::current_exe().map_or_else(
+        |_| r".\luabuddy.exe".to_owned(),
+        |path| format!("& {}", shell_word(&path.to_string_lossy())),
+    );
+    #[cfg(not(windows))]
+    let cli = "luabuddy";
+    format!(
+        "{cli} {action} --profiles-dir {} --mod {}",
+        shell_word(&directory.to_string_lossy()),
+        shell_word(id.as_str())
+    )
 }
 
 struct SelectedProfiles {
@@ -108,19 +131,14 @@ fn selected_profile_files(
             outcomes.push(if profile.enabled {
                 json!({"id":id, "outcome":"alreadyEnabled", "profile":target})
             } else {
-                json!({"id":id, "outcome":"existsDisabled", "profile":target, "enableCommand":format!(
-                    "luabuddy select --profiles-dir {} --mod {}",
-                    shell_word(&directory.to_string_lossy()),
-                    shell_word(id.as_str())
-                )})
+                json!({"id":id, "outcome":"existsDisabled", "profile":target, "enableCommand":selection_command("select", directory, &id)})
             });
             continue;
         }
         if queued.iter().any(|profile| profile.id == id) {
             return Err(invalid(format!(
-                "{id} is queued for one future game launch. Cancel that first: luabuddy deselect --profiles-dir {} --mod {} --once",
-                shell_word(&directory.to_string_lossy()),
-                shell_word(id.as_str())
+                "{id} is queued for one future game launch. Cancel that first: {} --once",
+                selection_command("deselect", directory, &id)
             )));
         }
         if directory.exists() {
