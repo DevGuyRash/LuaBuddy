@@ -1,6 +1,10 @@
 use crate::lua::{Context, Value};
-use jni::{JNIEnv, objects::JValue};
+use jni::{
+    JNIEnv,
+    objects::{JObject, JValue},
+};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -273,6 +277,7 @@ pub fn run(env: &mut JNIEnv<'_>, fixture: &Fixture) -> Result<()> {
             "baseline",
             baseline as fn(&mut JNIEnv<'_>, &Fixture) -> Result<()>,
         ),
+        ("Click to Start across Lua reset and loading states", click_to_start_request),
         ("compile failure", compile_failure),
         ("cooperative reload", cooperative_reload),
         ("cleanup quarantine", cleanup_failure),
@@ -324,6 +329,98 @@ pub fn run(env: &mut JNIEnv<'_>, fixture: &Fixture) -> Result<()> {
     } else {
         Err(failures.join("\n"))
     }
+}
+
+fn click_to_start_request(env: &mut JNIEnv<'_>, fixture: &Fixture) -> Result<()> {
+    fixture.clear_profiles()?;
+    let cancelled = journal(fixture, "click-to-start.cancelled")?.len();
+    let finished = journal(fixture, "click-to-start.finished")?.len();
+    let mut context = fresh(env)?;
+    lua(&mut context, "Events.OnMainMenuEnter.Add(function() end)")?;
+    trigger(&mut context, "OnMainMenuEnter")?;
+    lua(
+        &mut context,
+        "for _, value in ipairs({true, '10', {}, 0/0, 1/0}) do local ok, reason = LuaBuddy.skipClickToStart(value); assert(ok == false and type(reason) == 'string') end; assert(LuaBuddy.skipClickToStart(10, 20) == false); assert(LuaBuddy.skipClickToStart() == true); assert(LuaBuddy.skipClickToStart(60) == true)",
+    )?;
+    let mut context = fresh(env)?;
+    trigger(&mut context, "OnGameStart")?;
+    let (machine, original, first, second) = context.jni(|env| {
+        let machine = env
+            .get_static_field("zombie/GameWindow", "states", "Lzombie/gameStates/GameStateMachine;")?
+            .l()?;
+        let original = env
+            .get_field(&machine, "current", "Lzombie/gameStates/GameState;")?
+            .l()?;
+        // Inert instances expose the real JNI fields without loading a world.
+        let first = env.alloc_object("zombie/gameStates/GameLoadingState")?;
+        let second = env.alloc_object("zombie/gameStates/GameLoadingState")?;
+        Ok((
+            env.new_global_ref(machine)?,
+            env.new_global_ref(original)?,
+            env.new_global_ref(first)?,
+            env.new_global_ref(second)?,
+        ))
+    })?;
+    let set_current = |context: &mut Context<'_, '_>, current: &JObject<'_>| {
+        context.jni(|env| {
+            env.set_field(
+                machine.as_obj(),
+                "current",
+                "Lzombie/gameStates/GameState;",
+                JValue::Object(current),
+            )
+        })
+    };
+    let force_done = |context: &mut Context<'_, '_>, loading: &JObject<'_>| {
+        context.jni(|env| env.get_field(loading, "forceDone", "Z")?.z())
+    };
+    let result = (|| {
+        set_current(&mut context, first.as_obj())?;
+        await_click_proof("The request did not reach the loading screen after Lua reset", || {
+            force_done(&mut context, first.as_obj())
+        })?;
+        context.jni(|env| env.set_field(first.as_obj(), "forceDone", "Z", JValue::Bool(0)))?;
+        await_click_proof("The watcher did not reassert the click after a reset", || {
+            force_done(&mut context, first.as_obj())
+        })?;
+        lua(
+            &mut context,
+            "assert(LuaBuddy.skipClickToStart(false) == true); assert(LuaBuddy.skipClickToStart(false) == true)",
+        )?;
+        if force_done(&mut context, first.as_obj())?
+            || journal(fixture, "click-to-start.cancelled")?.len() != cancelled + 1
+        {
+            return Err("Cancellation did not clear the posted click and end the request once".into());
+        }
+        lua(&mut context, "assert(LuaBuddy.skipClickToStart(60) == true)")?;
+        await_click_proof("A new request did not post a click", || {
+            force_done(&mut context, first.as_obj())
+        })?;
+        set_current(&mut context, second.as_obj())?;
+        await_click_proof("The request did not end after leaving the first loading screen", || {
+            Ok(journal(fixture, "click-to-start.finished")?.len() == finished + 1)
+        })?;
+        if force_done(&mut context, second.as_obj())? {
+            return Err("The second loading screen received the first screen's click".into());
+        }
+        Ok(())
+    })();
+    let cancellation = lua(&mut context, "LuaBuddy.skipClickToStart(false)").map(drop);
+    let restoration = set_current(&mut context, original.as_obj());
+    result.and(cancellation).and(restoration)?;
+    println!("PASS public Click to Start callable, Lua reset, click reassertion, cancellation, and one-shot loading-state identity");
+    Ok(())
+}
+
+fn await_click_proof(reason: &str, mut observed: impl FnMut() -> Result<bool>) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !observed()? {
+        if Instant::now() >= deadline {
+            return Err(reason.into());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Ok(())
 }
 
 fn cooperative_source(version: i32) -> String {

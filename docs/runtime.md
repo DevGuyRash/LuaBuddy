@@ -20,6 +20,12 @@ Each Lua environment owns a session, one retained require resolver, module value
 
 One-launch registrations have a separate process lifetime. On its first client environment initialization, including the menu, the native runtime validates the pending queue under an exclusive lock, then claims each usable registration by removing its file before third-party source execution, and retains those profiles across reconnects. A registration that is invalid or conflicts with a persistent profile stays in the queue without affecting the others, and files that are not registrations are ignored. A persistent profile that can't be read might shadow any registration, so the whole queue waits until that file is fixed or removed. A later process does not restore them, including after a crash or a launch that exits at the menu. A registration queued after initialization belongs to a future process. Persistent profiles and upstream source directories remain untouched. The CLI's `profiles` command lists unclaimed registrations separately from persistent profiles, reports the ones a claim would skip or hold, and names any profile file it can't read. See [one-launch testing](workflows.md#test-a-mod-for-one-game-launch).
 
+## Click to Start
+
+A mod can call `LuaBuddy.skipClickToStart(seconds)` to let the next single-player or multiplayer loading screen continue automatically. Each call opts in for one loading screen and returns `true` when accepted. With no argument or with `nil`, the request stays pending for 300 seconds. A finite number of seconds is clamped to 10–1800. A new request while one is pending renews its timeout. An invalid argument returns `false` and an error message.
+
+The request survives Lua resets in the same game process. The game handles the click only once its own loading and readiness checks pass. The request ends when that loading screen leaves or the timeout elapses. Call `LuaBuddy.skipClickToStart(false)` to cancel a pending request. Cancellation returns `true` even if there is no request. The capability applies only to Click to Start. Errors and other prompts still require the game's normal handling.
+
 ## Profile fields
 
 A profile is a UTF-8 Java-properties file with one native mod ID. LuaBuddy reads files ending in `.properties` directly in the profile directory, in filename order. Empty installations select no profiles. The Rust reader preserves Java escaping, continuations, and ASCII trimming semantics. Unknown keys, duplicate IDs, invalid booleans, cycles, and invalid metadata receive source-scoped errors.
@@ -152,6 +158,7 @@ Each entry has `time` (UTC), `seq`, `session`, `level`, `event` and `message`. I
 | --- | --- |
 | Agent initialization, callback errors and world readiness | `agent.started`, `agent.limited`, `agent.startup`, `agent.lifecycle`, `lifecycle.failed`, `session.started`, `session.ready` |
 | Restoring the player's mods on a menu built from a server's list | `menu.restore` |
+| Opt-in Click to Start requests | `click-to-start.requested`, `click-to-start.finished`, `click-to-start.expired`, `click-to-start.cancelled`, `click-to-start.failed` |
 | Profile and catalog reading, one-launch claims | `profile.template`, `profile.templates`, `profile.unreadable`, `catalog.unreadable`, `catalog.eligibility`, `selection.once` |
 | Reading and compiling ahead | `prefetch.done`, `prefetch.compiled`, `prefetch.skipped` |
 | Loader operation and ordering | `loader.intent`, `loader.resolved`, `loader.outcome`, `loader.failed` |

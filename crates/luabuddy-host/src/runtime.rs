@@ -28,6 +28,7 @@ impl Deferred {
     }
 }
 
+mod click_to_start;
 mod loader;
 pub use loader::{apply, precompile};
 
@@ -473,6 +474,7 @@ fn start(context: &mut Context<'_, '_>, load: bool, start_entered: bool) -> Resu
         ("refresh", refresh_callback as callables::Handler),
         ("reload", reload_callback),
         ("retryPatches", retry_patches_callback),
+        ("skipClickToStart", click_to_start::callback),
     ] {
         let function = callable(context, handler)?;
         context.set(&state, name, &function)?;
