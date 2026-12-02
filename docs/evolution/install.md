@@ -16,7 +16,7 @@ Build the Rust workspace with the pinned toolchain and locked dependencies. An o
 cargo build --release --locked --offline
 ```
 
-Create a package using the native runtime and declarative profile catalog. The package command copies the current LuaBuddy executable, native runtime, license notices, profile templates and their associated patch files. It creates a versioned integrity manifest without copying game files or executable Lua hooks. Package entries beneath `profiles/` must be direct `.properties` templates or valid `<hook>.patch` files named for a template’s hook.
+Create a package using the native runtime and declarative profile catalog. The package command copies the current LuaBuddy executable, native runtime, license notices, profile templates and their associated patch files. It creates a versioned integrity manifest without copying game files or executable Lua hooks. Package entries beneath `profiles/` must be direct `.properties` templates or valid `<hook>.patch` files named for a template's hook.
 
 ```sh
 target/release/luabuddy package --runtime target/release/libluabuddy_host.so --profiles-dir profiles --out dist/LuaBuddy-linux-x86_64

@@ -4,13 +4,13 @@ Use the pinned Rust toolchain and committed lockfiles. The aggregate driver is R
 
 ## Run the portable checks
 
-Cache the declared dependencies before an offline run. The first `--offline` keeps Cargo offline while it builds the driver. The second keeps the driver’s child commands offline.
+Cache the declared dependencies before an offline run, then execute the portable aggregate.
 
 ```sh
 cargo fetch --locked
 cargo fetch --locked --manifest-path examples/extensions/math-guard/Cargo.toml
 cargo fetch --locked --manifest-path examples/extensions/string-observer/Cargo.toml
-cargo --offline xtask check --portable --offline
+cargo xtask check --portable --offline
 ```
 
 The driver builds the complete application before running tests. It checks workspace formatting and strict Clippy, runs behavior and installer tests, compiles two independent Rust extensions, exercises their actual ABI consumer, validates the bundled profile catalog, creates and verifies a package from the current native artifact, and rejects prohibited implementation payload files in that package.
@@ -24,7 +24,7 @@ Portable CI runs on Linux, Windows, and macOS for pull requests and for `main`; 
 Supply the selected installation directory, or let the installer identify one Steam game installation. An ambiguous or absent installation fails the native aggregate; use `--portable` when that narrower scope is intended.
 
 ```sh
-cargo --offline xtask check --offline --game-dir /path/to/ProjectZomboid
+cargo xtask check --offline --game-dir /path/to/ProjectZomboid
 ```
 
 The driver selects `jre64/bin/java` from that installation, records its actual Java version and process architecture, and sets the proof invocation environment to that JVM. It does not infer JVM architecture from the machine CPU or fall back silently to `JAVA_HOME`.
@@ -67,16 +67,16 @@ Install a reviewed `cargo-audit` development tool and keep a usable RustSec advi
 
 ```sh
 cargo xtask audit
-cargo --offline xtask audit --offline
+cargo xtask audit --offline
 ```
 
-The audit covers the workspace lockfile, both extension examples and the native verification proof lockfiles. The separate release-reproducibility tool (`proofs/reproducible/Cargo.lock`) is outside that list. Offline mode supplies `--no-fetch --no-yanked`; the result covers the available cached advisories; check the database revision when reporting an offline result. Registry yanked-crate lookup is explicitly not run offline. `cargo xtask audit` runs only this audit. `cargo xtask check` includes it when given `--audit` and otherwise records it as not run.
+The audit covers the workspace lockfile, both extension examples and the native verification proof lockfiles. The separate release-reproducibility tool (`proofs/reproducible/Cargo.lock`) is outside that list. Offline mode supplies `--no-fetch --no-yanked`, so a missing advisory database fails rather than becoming a security pass. An offline result covers only the cached advisories, so report the database revision with it. Registry yanked-crate lookup is explicitly not run offline. `cargo xtask audit` runs only this audit. `cargo xtask check` includes it when given `--audit` and otherwise records it as not run.
 
 To verify release artifacts, build them first and supply both paths. Add the package directory when that same release has been packaged.
 
 ```sh
 cargo build --release --locked --offline
-cargo --offline xtask check --offline --audit --game-dir /path/to/ProjectZomboid --runtime target/release/libluabuddy_host.so --cli target/release/luabuddy --package dist/LuaBuddy-linux-x86_64
+cargo xtask check --offline --audit --game-dir /path/to/ProjectZomboid --runtime target/release/libluabuddy_host.so --cli target/release/luabuddy --package dist/LuaBuddy-linux-x86_64
 ```
 
 `--runtime` selects the exact library for native callable, patcher, runtime, and normal-product extension proofs. `--cli` selects the executable for discovery, profile inspection, packaging, and extension approval. Helper consumers for metadata, native preference APIs, and classloader interleaving compile from the current source and use the selected game's JVM. They are distinct evidence from execution of the selected library.
@@ -103,8 +103,8 @@ Use disposable client caches, displays, profiles, and loopback servers. Keep the
 1. Install a clean package with no selected profiles through the real launcher override. Confirm the native manager appears after an ordinary launch.
 2. Exercise installed discovery, details, search, unavailable Workshop, already subscribed read-only content, pagination, genuine per-item failures, and repeated open/close.
 3. Drive actual controls with mouse and keyboard. Check focus, held Return, Escape, pending Options preservation, bounded dialogs, and controller navigation where hardware is available.
-4. Type without submitting in each browse view. Confirm **My mods** filters installed rows and Workshop searches debounce, active scope stays visible, and stale queries cannot replace current results. Keep subscription and download operations separate from observational query cancellation.
-5. Check the selected mod’s primary action, **More...** menu, upstream description, long paths, diagnostic details, keyboard controls and **Reload** action for cooperating mods. Verify actual selection files and runtime states after actions, including failures and startup-only refusals.
+4. Type without submitting in each browse view. Confirm **My mods** and **Subscribed** filter as you type, **All of the Workshop** waits for a typing pause, active scope stays visible, and stale queries cannot replace current results. Keep subscription and download operations separate from observational query cancellation.
+5. Check the selected mod's primary action, **More...** menu, upstream description, long paths, diagnostic details, keyboard controls and **Reload** action for cooperating mods. Verify actual selection files and runtime states after actions, including failures and startup-only refusals.
 6. Add supported selections through actual native controls. Inspect saved preferences and profile contents, including Unicode names, continued properties, and file permissions.
 7. Join an isolated ordinary-role multiplayer client to a loopback server with `Mods=`, `WorkshopItems=`, and `DoLuaChecksum=true`. Check affected integrations alone and with relevant Auto All/AllTheInfo combinations.
 8. Cover initial restoration, reconnect, runtime addition, repeated no-op refresh, supported cleanup replacement, refusal, syntax failure, and uncertain cleanup. Inspect actual controls and saved state.

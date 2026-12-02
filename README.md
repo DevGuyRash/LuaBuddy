@@ -121,9 +121,9 @@ Compiled Rust extensions use a versioned C ABI. Loading requires exact artifact,
 Run the portable aggregate without proprietary game files, or supply a supported installed game for native proofs.
 
 ```sh
-cargo --offline xtask check --portable --offline
-cargo --offline xtask check --offline --game-dir /path/to/ProjectZomboid
-cargo --offline xtask check --offline --audit --game-dir /path/to/ProjectZomboid
+cargo xtask check --portable --offline
+cargo xtask check --offline --game-dir /path/to/ProjectZomboid
+cargo xtask check --offline --audit --game-dir /path/to/ProjectZomboid
 ```
 
 An offline build needs the locked dependencies already cached. The optional offline audit also needs a cached advisory database. [Verification](docs/verification.md) describes fetching those development inputs, evidence, exact proof scope, and separate graphical and performance gates. The [migration verification report](docs/evolution/verification-report.md) and [behavior ledger](docs/evolution/behavior.md) record earlier artifact-specific results; the [original migration request](docs/evolution/request.md) describes goals rather than shipped features. The [rc.3 event-dispatch benchmark](docs/evolution/event-dispatch.md) covers a headless workload, not game FPS. [Publishing](docs/publishing.md) covers the release and Workshop listing.

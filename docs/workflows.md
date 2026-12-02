@@ -70,7 +70,7 @@ luabuddy deselect --mod Example --once
 
 ## Download and select a Workshop mod
 
-1. Open **Workshop**. **Subscribed** lists your subscriptions and filters them as you type; **All of the Workshop** searches Steam after a 400 ms typing pause. Queries have a 45-second timeout. Scroll to the end for the next page of up to 50 items.
+1. Open **Workshop**. **Subscribed** lists your subscriptions and filters them as you type; **All of the Workshop** searches Steam after a 400 ms typing pause, with a 45-second timeout; scroll to the end of its results for the next page of up to 50 items.
 2. Select an item to read its description, size, and what it needs. **Open its page** shows the author's page in the Steam overlay or your browser; when neither is available the link is copied.
 3. Choose **Subscribe and download**, or **Download the update** when one is available. The status line follows the download. A download that stops advancing for 90 seconds is reported; Steam may still continue it.
 4. When it finishes, LuaBuddy reads your mod folders again. Choose **Show in My mods** to find what the item installed; one item can contain several mods.
