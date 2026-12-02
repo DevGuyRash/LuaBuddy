@@ -100,6 +100,6 @@ Remove the owned integration and unchanged native generation files.
 luabuddy uninstall --game-dir /path/to/ProjectZomboid
 ```
 
-Uninstall preserves selected profiles, native repair recovery copies, Workshop content, and user-modified native files. It restores an override that existed before LuaBuddy, and removes an unedited one even if Steam's base changed meanwhile. If the override has your own changes, it removes only LuaBuddy's arguments, keeps the changes, and says so. A repeated uninstall succeeds without additional changes.
+Uninstall preserves selected profiles, native repair recovery copies, Workshop content, and user-modified native files. It restores an override that existed before LuaBuddy, and removes an unedited one even if Steam's base changed meanwhile. If the override has your own changes, it removes only LuaBuddy's arguments, keeps the changes, and says so. A repeated uninstall succeeds without additional changes. It leaves `.luabuddy/install.lock`, an empty file whose lock the operating system releases when each LuaBuddy command exits, so it never blocks a later command.
 
 Native game launch is verified on Linux x86_64. The [experimental Windows x64 installer](../windows-cli.md) has installation, rollback, and stock-JDK tests, not verified gameplay. There is no macOS game-verified package. Graphical setup removes the terminal step from the accepted Workshop workflow, but it remains an explicit activation action. Consult the platform capability report for the remaining subscribe-only activation gate.
