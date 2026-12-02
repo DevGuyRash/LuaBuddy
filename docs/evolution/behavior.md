@@ -7,7 +7,7 @@ The acceptance source is [the original request](request.md). The migration basel
 | Behavior | Rust owner | Verification boundary |
 | --- | --- | --- |
 | Fresh selection is empty; arbitrary IDs preserve Unicode and portable filenames. | `luabuddy-core::profile`, Rust installer, UI persistence. | Real catalog consumer, installer CLI journeys, native profile parsing, graphical persisted selection. |
-| Java properties escaping, continuations, booleans, duplicate IDs, and precise legacy-hook refusal. | Core profile parser and integrity-checked migration catalog. | Core contracts, archived original-hook migration, invalid custom hook native consumer, graphical continued-property preservation. |
+| Java properties escaping, continuations, booleans, duplicate IDs, and unknown-option rejection. | Core profile parser. | Core contracts, invalid profile native consumer, graphical continued-property preservation. |
 | Native discovery/version/dependency metadata, registered aliases, top-level mod.info discovery and cache recovery. | Native game adapter. | Actual game/JVM metadata consumer. |
 | Common/version precedence, shared/client separation, normalized aliases, server/translation source exclusion and deterministic glob filtering. | Core source scanner and module registry. | Actual production runtime fixtures and source-policy contracts. |
 | Native requirements plus optional before/after/preloads; missing requirements/cycles; native-active reciprocal order. | Core resolver and session preflight. | Actual native runtime ordering and failure-isolation cases. |
@@ -23,14 +23,14 @@ The acceptance source is [the original request](request.md). The migration basel
 | Opt-in mounting preserves native server IDs and cannot claim every native asset. | Native filesystem adapter plus explicit profile intent. | Native metadata/consumer checks and integration-specific graphical assets. |
 | Live eligibility and future native selection remain separate. | Shared activation policy, explicit `live` metadata, and native default-selection adapter. | Final native preference roundtrip and graphical checks must confirm future selection without mutating the current world/server. |
 | Pending Options, keyboard dismissal, modal focus, repeated opening and persisted controls. | Rust UI through existing native factories. | Actual isolated graphical client. Controller hardware needs its own evidence. |
-| Stable sessions, source/stage/configuration metadata, Lua/Java traces and truthful failure states. | Core diagnostics, native report adapter, CLI inspection. | Actual written reports, rejected-generation retention and malformed/stale/failed CLI report checks. |
-| Preserve launcher flags/configuration, profiles, user edits and shared legacy consumers through install/update/repair/rollback/uninstall. | Rust installer, immutable generations and transaction journal. | Outside-in CLI fixtures, interrupted-prefix recovery, exact migration, Unicode paths and real launcher activation. |
+| Stable sessions, source/stage/configuration metadata, Lua/Java traces and truthful failure states. | Core diagnostics, native report adapter, CLI inspection. | Actual written reports, rejected-generation retention and malformed, mismatched-profile-directory and failed CLI report checks. |
+| Preserve launcher flags/configuration, profiles and user edits through install/update/repair/rollback/uninstall. | Rust installer, immutable generations and transaction journal. | Outside-in CLI fixtures, interrupted-prefix recovery, Unicode paths and real launcher activation. |
 
 The native adapter refuses unsupported game layouts and unknown defining loaders. It does not bypass checksums, server restrictions, or anti-cheat. A compiled source is not evidence that arbitrary third-party side effects can be rolled back.
 
 ## Bundled integration inventory
 
-These identifiers come from the actual `profiles/*.properties` catalog. Only explicitly selected profiles activate. `profiles/hooks.rs` supplies all 16 compiled Rust hook replacements. No bundled profile declares cleanup merely because initialization succeeds.
+These identifiers come from the actual `profiles/*.properties` catalog. Only explicitly selected profiles activate. `profiles/hooks.rs` accepts 17 hook identifiers. Nine templates select a hook. The other eight identifiers remain valid for existing profiles that used a hook to restore saved settings. The loader now restores those settings itself. No bundled profile declares cleanup merely because initialization succeeds.
 
 | Profile ID | Rust hook | Declarative purpose |
 | --- | --- | --- |
@@ -38,28 +38,32 @@ These identifiers come from the actual `profiles/*.properties` catalog. Only exp
 | `AreaTasks` | None. | Native ID-only initialization. |
 | `AutoAll` | `AutoAll` | Native mechanics/pathfinding preloads and startup replay. |
 | `AutoFishing` | None. | Opt-in native file mounting. |
+| `AutoShareMapMarkers` | None. | Native discovery with automatic eligibility. |
 | `CraftPlanner` | `CraftPlanner` | Optional Neat Crafting order, mounting and boot replay. |
 | `EURY_CRAFTING` | `EURY_CRAFTING` | Restore and apply upstream preferences; bind cross-save favourites for players created before the mod loaded. |
-| `KADropnLoot` | `KADropnLoot` | Optional NeatUI order and preferences. |
-| `LootSenseQuickStack` | `LootSenseQuickStack` | Restore upstream preferences. |
-| `LootSenseStorage` | `LootSenseStorage` | Startup replay and preferences. |
-| `LootTrackerB42` | `LootTrackerB42` | Mounting, startup replay and preferences. |
+| `KADropnLoot` | None. | Optional NeatUI order and preferences. |
+| `LootSenseQuickStack` | None. | Restore upstream preferences. |
+| `LootSenseStorage` | None. | Startup replay and preferences. |
+| `LootTrackerB42` | None. | Mounting, startup replay and preferences. |
 | `MMReforgedC` | None. | Mounting plus scoped boot/start replay. |
 | `NeatUI_Framework` | None. | Optional native dependency and image mounting. |
 | `NeatUI_Inventory` | `NeatUI_Inventory` | Optional wrapper order, mounting and existing-page reconstruction. |
 | `NeatUI_Mechanics` | `NeatUI_Mechanics` | Mounting and existing mechanics UI/sidebar adaptation. |
-| `NutritionHelper` | `NutritionHelper` | Optional AllInfo order, startup replay and preferences. |
-| `P4AlarmSyndrome` | `P4AlarmSyndrome` | Mounting, start/load replay and preferences. |
+| `NutritionHelper` | None. | Optional AllInfo order, startup replay and preferences. |
+| `P4AlarmSyndrome` | None. | Mounting, start/load replay and preferences. |
+| `PinyosShelfAware` | `PinyosShelfAware` | Client scanner, optional NeatUI order and death-recovery exclusion. |
+| `PourIntoContainer` | None. | Preserve vanilla liquid menus and replay startup. |
 | `QuickBuildMenu` | `QuickBuildMenu` | Native action preload, preferences and startup favorite preservation. |
 | `ReloadAllAmmo` | None. | Native source behavior and icon mounting. |
 | `RetroDashboard` | `RetroDashboard` | Mounting and upstream dashboard factory adaptation. |
+| `SecondNature` | None. | Mount menu icons and replay startup. |
 | `SuperOl3gContextMenuIcons` | None. | Optional companion order, mounting and startup replay. |
-| `TrueLineOfSight` | `TrueLineOfSight` | Mounting and upstream preferences. |
+| `TrueLineOfSight` | None. | Mounting and upstream preferences. |
 | `vac_mod_b42_10` | None. | Native ID-only initialization. |
-| `WalkLootForage` | `WalkLootForage` | Found from its top-level mod.info by ID, startup replay and preferences. |
+| `WalkLootForage` | None. | Found from its top-level mod.info by ID, startup replay and preferences. |
 | `WhatItDoes` | None. | Scoped startup initialization. |
 
-Recount the current catalog through `luabuddy profiles --profiles-dir profiles`. The package's migration catalog records the exact original hook digests without retaining executable compatibility payloads in the release package. Custom or modified hooks are preserved and refused precisely until their behavior has a supported Rust or bounded declarative replacement.
+Recount the current catalog through `luabuddy profiles --profiles-dir profiles`.
 
 ## Added product capabilities
 
@@ -69,8 +73,8 @@ Recount the current catalog through `luabuddy profiles --profiles-dir profiles`.
 | Two independent compiled Rust extensions through a versioned C ABI. | Patcher extension boundary and example crates. | Actual binary loading and live JVM replacement/observation; explicit approval and full OS privilege contract. |
 | Native Kahlua callbacks without executable foreign helpers. | Declaration-only native bridge and weak callable ownership. | Real arguments/returns/errors/reentrancy, native UI callback and classloader isolation proof. |
 | In-game installed discovery and initialized Workshop search/details. | Native UI and Steam adapter. | Actual isolated graphical read-only workflow. Per-item unavailability stays distinct from healthy results. |
-| Subscription/download controls and observed progress/failure. | Item-scoped intent, native callbacks and owner-thread ticket polling. | Native notification proof is account-free. New account mutation testing remains explicitly blocked by the user's choice. |
-| Native packaging, integrity manifests, migration and recovery. | Rust CLI and verification driver. | Real launcher plumbing plus disposable installer and interrupted-write scenarios. |
+| Subscription/download controls and observed progress/failure. | Item-scoped intent, native callbacks and owner-thread ticket polling. | Native notification proof is account-free. The separate [Steam journeys](workshop.md) exercised two fresh-state subscriptions and downloads of one item. |
+| Native packaging, integrity manifests and recovery. | Rust CLI and verification driver. | Real launcher plumbing plus disposable installer and interrupted-write scenarios. |
 | Subscribe-only one-click Workshop activation. | Host/platform activation boundary. | Unresolved. Delivered native content has no demonstrated automatic activation action in the inspected Workshop loading path. |
 | Windows/macOS live execution and matched game performance. | Platform/release verification. | Not established by portable CI or native micro proofs. |
 

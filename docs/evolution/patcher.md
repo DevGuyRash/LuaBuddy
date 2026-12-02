@@ -16,7 +16,7 @@ Diagnostics distinguish `registered`, `installed`, `rejected`, `failed`, `disabl
 
 ## Capability contract
 
-`PatchBackend::capabilities` starts empty. The JVM adapter advertises only capabilities it has verified. The current candidate selective-breakpoint mechanism can potentially support entry observation, local argument edits, and typed early return. The native proof determines which of these are actually enabled.
+`PatchBackend::capabilities` starts empty. The JVM adapter advertises only capabilities it has verified. When breakpoint support is available, the JVM adapter supports entry observation, integer-like argument edits and integer-like early returns. The [JVM adapter contract](jvm-patcher.md#implemented-operations) lists the supported descriptors.
 
 | Hook kind | Dispatcher behavior | Native requirement |
 | --- | --- | --- |

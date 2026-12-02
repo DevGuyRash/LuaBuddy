@@ -8,6 +8,8 @@ Use the pinned Rust toolchain, cached locked dependencies, GNU tar, and gzip. Ke
 "$(rustc --print sysroot)/bin/cargo" run --manifest-path proofs/reproducible/Cargo.toml --locked --offline -- --source . --out dist/reproducibility --evidence /path/to/external/evidence --epoch 1794184183
 ```
 
+At commit `1bca996`, the command finishes build A and stops before build B with `Compiled input was absent from the initial snapshot: docs/windows-cli.md`. The CLI embeds that guide, and the proof's source inventory omits it. The results below apply to the recorded earlier build.
+
 The check verifies that the selected compiler matches `rust-toolchain.toml`, then invokes the toolchain's native Cargo and rustc executables directly. It disables compiler wrappers and incremental compilation, uses fresh target directories, and requires verbose logs containing actual production code generation and linking commands. A cached Cargo dispatcher on `PATH` is not used for either production build.
 
 Actual rustc dependency files identify the compiled source graph. The input record also includes Cargo declarations, the lockfile, toolchain selection, and the packaged profile catalog. This includes the embedded patcher verification mode and excludes the standalone runtime driver that the production library does not compile. Changes to any selected input during verification invalidate acceptance.
@@ -29,6 +31,6 @@ The native-only purge used Rust 1.99.1 on Linux x86_64. Two fresh direct-toolcha
 
 The native-only package passed the 44-check offline native aggregate, with four explicitly separate workflows not run by that command. Its actual CLI also completed a disposable install, update, rollback, repair, verification, uninstall, and repeated uninstall sequence while preserving current profiles and unrelated JVM settings.
 
-Earlier `17ffaedb` and `1d44f599` gameplay, Steam, and GPU observations remain tied to those artifacts. The current normal session's 24-profile startup used `1d44f599`; the newly installed native-only build applies on the next normal launch. No graphical or performance result is inferred from this rebuild.
+Earlier `17ffaedb` and `1d44f599` gameplay, Steam, and GPU observations remain tied to those artifacts. At the time of that check, the normal session's 24-profile startup used `1d44f599` and the native-only build was installed for the following launch. No graphical or performance result is inferred from this rebuild.
 
 The preceding `832d2d86` software-rendered comparison and integration matrix retain their own evidence scope. An earlier exploratory comparison through a cached Cargo dispatcher was discarded before the direct-toolchain procedure. This procedure proves reproducibility in its recorded build environment; other compilers, operating systems, and runtime acceptance require their separate checks.
