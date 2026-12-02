@@ -141,6 +141,11 @@ pub struct Profile {
     pub exclude: Vec<String>,
     pub exclude_when: BTreeMap<ModId, Vec<String>>,
     pub mount: bool,
+    /// The mod runs on the main menu, so it is brought back there when the
+    /// game builds the menu from a server's mod list. Unset falls back to the
+    /// mod's bundled template.
+    #[serde(default)]
+    pub menu: Option<bool>,
     pub replay: BTreeSet<ReplayEvent>,
     pub hook: Option<String>,
     pub cleanup: Option<String>,
@@ -158,7 +163,7 @@ impl Profile {
             let values = parse_properties(text)?;
             const KEYS: &[&str] = &[
                 "id", "path", "enabled", "exclude", "preload", "hook", "requires", "after",
-                "before", "mount", "replay", "workshop", "item", "name", "cleanup", "live",
+                "before", "mount", "menu", "replay", "workshop", "item", "name", "cleanup", "live",
                 "patch",
             ];
             for key in values.keys() {
@@ -295,6 +300,10 @@ impl Profile {
                 exclude: split_list(value("exclude")),
                 exclude_when,
                 mount: boolean("mount", false)?,
+                menu: match value("menu") {
+                    "" => None,
+                    _ => Some(boolean("menu", false)?),
+                },
                 replay,
                 hook,
                 cleanup,

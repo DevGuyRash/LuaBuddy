@@ -16,6 +16,7 @@ mod jvmti;
 mod layout;
 mod log;
 mod lua;
+mod menu;
 mod observe;
 pub mod patcher;
 mod prefetch;

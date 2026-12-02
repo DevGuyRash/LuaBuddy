@@ -220,12 +220,13 @@ pub fn retry_extensions(context: &mut Context<'_, '_>, session_id: u64) -> Resul
 }
 
 /// Every event the runtime acts on.
-pub const EVENTS: [&str; 5] = [
+pub const EVENTS: [&str; 6] = [
     "OnMainMenuEnter",
     "OnGameBoot",
     "OnGameStart",
     "OnCreateUI",
     "OnTick",
+    "OnFETick",
 ];
 
 /// Whether an event matters here. Asked for every event the game triggers.
@@ -234,6 +235,7 @@ pub fn watches(name: &str, enter: bool) -> bool {
         "OnMainMenuEnter" | "OnGameStart" | "OnCreateUI" => true,
         "OnGameBoot" => enter,
         "OnTick" => !enter && AFTER_TICK.load(Ordering::Relaxed),
+        "OnFETick" => !enter && crate::menu::pending(),
         _ => false,
     }
 }
@@ -247,7 +249,12 @@ pub fn event(env: &mut JNIEnv<'_>, name: &str, enter: bool) -> Result<()> {
     }
     let mut context = Context::current(env)?;
     if name == "OnGameBoot" {
+        crate::menu::booted(&mut context);
         crate::prefetch::start(&mut context);
+        return Ok(());
+    }
+    if name == "OnFETick" {
+        crate::menu::frame(&mut context);
         return Ok(());
     }
     if name == "OnMainMenuEnter" {
@@ -328,6 +335,16 @@ pub fn event(env: &mut JNIEnv<'_>, name: &str, enter: bool) -> Result<()> {
                     .write();
                 run_deferred(&mut context, id, false)?;
             }
+        }
+        if !enter
+            && name == "OnMainMenuEnter"
+            && let Err(error) = crate::menu::entered(&mut context)
+        {
+            log::warn(
+                "menu.restore",
+                format!("Could not check the mods running on the menu: {error}"),
+            )
+            .write();
         }
         if !enter
             && matches!(name, "OnMainMenuEnter" | "OnGameStart")

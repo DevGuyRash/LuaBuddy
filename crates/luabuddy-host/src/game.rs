@@ -235,6 +235,23 @@ fn resolve(
     Ok(result)
 }
 
+/// Whether the game would load this mod: installed and available, as its own
+/// mod loading checks.
+pub fn available(context: &mut Context<'_, '_>, id: &ModId) -> Result<bool> {
+    context.jni(|env| {
+        let id = env.new_string(id.as_str())?;
+        let value = env
+            .call_static_method(
+                "zombie/gameStates/ChooseGameInfo",
+                "getAvailableModDetails",
+                "(Ljava/lang/String;)Lzombie/gameStates/ChooseGameInfo$Mod;",
+                &[JValue::Object(&id)],
+            )?
+            .l()?;
+        Ok(!value.is_null())
+    })
+}
+
 /// The game's record of an installed mod; nil when it isn't installed.
 pub fn native_info(context: &mut Context<'_, '_>, id: &ModId) -> Result<Value> {
     context.jni(|env| {
