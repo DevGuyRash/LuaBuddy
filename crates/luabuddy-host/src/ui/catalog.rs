@@ -75,15 +75,28 @@ impl Catalog {
                 queue.push_back((folder, true));
             }
         }
+        let mut broken = Vec::new();
         for folder in game::flat_roots(context)? {
-            let folder = folder.to_string_lossy().into_owned();
-            if seen.insert(folder.clone()) {
-                queue.push_back((folder, false));
+            // LuaBuddy hands folder names to the game as text, which a name
+            // that is not valid Unicode cannot carry intact. Its lossy spelling
+            // stays out of `seen` so it cannot hide a real folder of that name.
+            let Some(name) = folder.to_str() else {
+                let directory = folder.to_string_lossy().into_owned();
+                let reason = "LuaBuddy can't read a folder whose name is not valid Unicode. Rename the folder to use this mod.".to_owned();
+                crate::log::warn("catalog.unreadable", reason.clone())
+                    .with(serde_json::json!({ "folder": directory }))
+                    .write();
+                broken.push(Broken { directory, reason });
+                continue;
+            };
+            if seen.insert(name.to_owned()) {
+                queue.push_back((name.to_owned(), false));
             }
         }
         Ok(Self {
             total: queue.len(),
             queue,
+            broken,
             ..Self::default()
         })
     }
