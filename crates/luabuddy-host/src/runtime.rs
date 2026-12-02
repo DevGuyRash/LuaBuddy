@@ -220,11 +220,12 @@ pub fn retry_extensions(context: &mut Context<'_, '_>, session_id: u64) -> Resul
 }
 
 /// Every event the runtime acts on.
-pub const EVENTS: [&str; 6] = [
+pub const EVENTS: [&str; 7] = [
     "OnMainMenuEnter",
     "OnGameBoot",
     "OnGameStart",
     "OnCreateUI",
+    "OnLoad",
     "OnTick",
     "OnFETick",
 ];
@@ -257,8 +258,10 @@ pub fn event(env: &mut JNIEnv<'_>, name: &str, enter: bool) -> Result<()> {
         crate::menu::frame(&mut context);
         return Ok(());
     }
-    if name == "OnMainMenuEnter" {
-        // Whichever way the game came back to its menu, compilations end here.
+    // Returning to the menu ends compilations. A join also raises this event, in
+    // the joining environment right after its OnGameBoot, but MainScreenState
+    // clears the client flag before its own event, so a client has not left.
+    if name == "OnMainMenuEnter" && !game::client(&mut context).unwrap_or(false) {
         crate::compile::clear();
     }
     let mut initialized_start = false;

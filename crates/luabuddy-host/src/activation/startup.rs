@@ -276,11 +276,7 @@ fn dependency_order(
                     let value = env
                         .call_method(info.object(), "getId", "()Ljava/lang/String;", &[])?
                         .l()?;
-                    let text = env
-                        .get_string(&JString::from(value))?
-                        .to_string_lossy()
-                        .into_owned();
-                    Ok(text)
+                    Ok(String::from(env.get_string(&JString::from(value))?))
                 })
             })?;
             if actual != id.as_str() {
@@ -405,7 +401,7 @@ fn java_strings(env: &mut JNIEnv<'_>, list: &JObject<'_>) -> jni::errors::Result
             .call_method(list, "get", "(I)Ljava/lang/Object;", &[JValue::Int(index)])?
             .l()?;
         let value = env.auto_local(JString::from(value));
-        result.push(env.get_string(&value)?.to_string_lossy().into_owned());
+        result.push(env.get_string(&value)?.into());
     }
     Ok(result)
 }

@@ -7,9 +7,9 @@
 //! closure is still made on the game's thread, because its constructor
 //! consults the game's event state, exactly as `LuaCompiler.loadstring` does.
 //!
-//! A compiled prototype never changes afterwards, so the one compiled from a
-//! file's exact text, under its exact name, serves every later load in this
-//! process. Anything else, such as an edited file, is a different key.
+//! Each filename keeps its last successfully compiled text. A changed input
+//! gets a fresh prototype, and a failed patched edit can still reuse the
+//! published version. Returning to the menu releases the slots.
 
 use crate::lua::{self, Context, Result, Value};
 use jni::{
@@ -21,7 +21,7 @@ use jni::{
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 /// Identifies one compilation: the chunk's name and the exact text compiled.
@@ -55,18 +55,19 @@ struct Handles {
 
 static HANDLES: OnceLock<Option<Handles>> = OnceLock::new();
 
-/// A compilation that is done, or under way on some thread.
-enum Slot {
-    Ready(GlobalRef),
-    Compiling,
-}
+/// Keep the last successful compilation for each filename. A worker holding
+/// a removed slot can finish without putting it back into the cache.
+#[derive(Default)]
+pub struct Slot(Mutex<Option<(Key, GlobalRef)>>);
 
-/// Compilations by key; the condition is signalled whenever one finishes.
-static COMPILED: OnceLock<(Mutex<HashMap<Key, Slot>>, Condvar)> = OnceLock::new();
+type Slots = HashMap<String, Arc<Slot>>;
+static COMPILED: OnceLock<Mutex<Slots>> = OnceLock::new();
 
-fn compiled() -> MutexGuard<'static, HashMap<Key, Slot>> {
-    let (slots, _) = COMPILED.get_or_init(Default::default);
-    slots.lock().unwrap_or_else(PoisonError::into_inner)
+fn compiled() -> MutexGuard<'static, Slots> {
+    COMPILED
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Whether this game's compiler can be called directly. Call it on the game's
@@ -93,7 +94,7 @@ fn handles() -> Option<&'static Handles> {
 fn resolve(env: &mut JNIEnv<'_>) -> jni::errors::Result<Handles> {
     let class = |env: &mut JNIEnv<'_>, name: &str| -> jni::errors::Result<GlobalRef> {
         let class = env.find_class(name)?;
-        env.new_global_ref(class)
+        lua::global(env, class)
     };
     let stream = class(env, "java/io/ByteArrayInputStream")?;
     let reader = class(env, "java/io/InputStreamReader")?;
@@ -130,41 +131,42 @@ fn as_class(reference: &GlobalRef) -> &JClass<'static> {
     reference.as_obj().into()
 }
 
-/// Whether this key was compiled already, or is being compiled now.
-pub fn known(key: &Key) -> bool {
-    compiled().contains_key(key)
-}
-
-/// Counts releases, so work begun before one keeps nothing after it.
+/// Counts releases, so a pass begun before one claims and publishes nothing after it.
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 
-/// The current generation, to hand to [`retain`] after a pass.
+/// The current generation, to hand to [`ahead_slot`] and [`retain`] for a pass.
 pub fn generation() -> u64 {
     GENERATION.load(Ordering::Acquire)
 }
 
-/// Keeps only the prototypes for these keys, so files no longer selected or
-/// since edited are released, unless everything was released since `since`.
-pub fn retain(keys: &std::collections::HashSet<Key>, since: u64) {
+/// Release paths no longer selected before starting this pass.
+pub fn retain(filenames: &std::collections::HashSet<&str>, since: u64) {
     let mut slots = compiled();
-    if generation() != since {
-        return;
+    if generation() == since {
+        let released: Vec<_> = slots
+            .extract_if(|name, _| !filenames.contains(name.as_str()))
+            .collect();
+        drop(slots);
+        drop(released);
     }
-    let released = slots
-        .extract_if(|key, slot| matches!(slot, Slot::Ready(_)) && !keys.contains(key))
-        .collect::<Vec<_>>();
-    // Deleting the references can wait for the lock to be free.
-    drop(slots);
-    drop(released);
 }
 
-/// Releases every kept prototype; compilations under way keep nothing.
+/// A pass retired before this lock was taken cannot claim a new slot.
+pub fn ahead_slot(filename: &str, since: u64) -> Option<Arc<Slot>> {
+    let mut slots = compiled();
+    (generation() == since).then(|| slot(&mut slots, filename))
+}
+
+fn slot(slots: &mut Slots, filename: &str) -> Arc<Slot> {
+    slots.entry(filename.to_owned()).or_default().clone()
+}
+
+/// Releases every kept prototype. A worker still compiling holds its own slot,
+/// which is no longer reachable, so it publishes into nothing.
 pub fn clear() {
     let mut slots = compiled();
     GENERATION.fetch_add(1, Ordering::AcqRel);
-    let released = slots
-        .extract_if(|_, slot| matches!(slot, Slot::Ready(_)))
-        .collect::<Vec<_>>();
+    let released = std::mem::take(&mut *slots);
     drop(slots);
     drop(released);
 }
@@ -177,64 +179,43 @@ pub struct Chunk {
 }
 
 /// Compiles the text on this thread, which must be attached to the JVM, the
-/// way `LuaCompiler.loadstring` does, minus the closure. Reuses an earlier
-/// compilation of the same key, waiting for one under way on another thread,
-/// and keeps a new one for later.
+/// way `LuaCompiler.loadstring` does, minus the closure. Reuses the file's
+/// compilation of exactly this text, waiting for one under way on another
+/// thread, and keeps a new one for later.
 pub fn chunk(env: &mut JNIEnv<'_>, filename: &str, text: &str) -> Chunk {
-    let key = key(filename, text);
-    let (_, finished) = COMPILED.get_or_init(Default::default);
-    let mut slots = compiled();
-    loop {
-        match slots.get(&key) {
-            Some(Slot::Ready(prototype)) => {
-                return Chunk {
-                    prototype: Ok(prototype.clone()),
-                    took: Duration::ZERO,
-                    reused: true,
-                };
-            }
-            Some(Slot::Compiling) => {
-                slots = finished.wait(slots).unwrap_or_else(PoisonError::into_inner);
-            }
-            None => break,
+    let slot = slot(&mut compiled(), filename);
+    slot.compile(env, filename, text)
+}
+
+impl Slot {
+    /// Reuses this file's kept compilation of the same text or makes and keeps one.
+    pub fn compile(&self, env: &mut JNIEnv<'_>, filename: &str, text: &str) -> Chunk {
+        let mut ready = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let key = key(filename, text);
+        if let Some((previous, prototype)) = &*ready
+            && previous == &key
+        {
+            return Chunk {
+                prototype: Ok(prototype.clone()),
+                took: Duration::ZERO,
+                reused: true,
+            };
         }
+        let chunk = compile(env, filename, text);
+        if let Ok(prototype) = &chunk.prototype {
+            *ready = Some((key, prototype.clone()));
+        }
+        chunk
     }
-    slots.insert(key, Slot::Compiling);
-    let since = generation();
-    drop(slots);
-    // Whatever happens, waiting threads must hear that this one is done.
-    let claim = Claim { key, finished };
+}
+
+fn compile(env: &mut JNIEnv<'_>, filename: &str, text: &str) -> Chunk {
     let started = Instant::now();
     let prototype = prototype(env, filename, text);
-    let took = started.elapsed();
-    if let Ok(prototype) = &prototype {
-        let mut slots = compiled();
-        if generation() == since {
-            slots.insert(key, Slot::Ready(prototype.clone()));
-        }
-    }
-    drop(claim);
     Chunk {
         prototype,
-        took,
+        took: started.elapsed(),
         reused: false,
-    }
-}
-
-/// Withdraws an unfinished claim on a key and wakes those waiting for it.
-struct Claim {
-    key: Key,
-    finished: &'static Condvar,
-}
-
-impl Drop for Claim {
-    fn drop(&mut self) {
-        let mut slots = compiled();
-        if matches!(slots.get(&self.key), Some(Slot::Compiling)) {
-            slots.remove(&self.key);
-        }
-        drop(slots);
-        self.finished.notify_all();
     }
 }
 
@@ -295,7 +276,7 @@ fn prototype(env: &mut JNIEnv<'_>, filename: &str, text: &str) -> Result<GlobalR
         }?
         .l()?;
         lua::source_metadata(env, &prototype, &name)?;
-        env.new_global_ref(prototype)
+        lua::global(env, prototype)
     }) {
         Ok(prototype) => Ok(prototype),
         Err(error) => Err(lua::failure(env, error)),
@@ -348,4 +329,25 @@ pub fn closure(context: &mut Context<'_, '_>, prototype: &GlobalRef) -> Result<V
         }?;
         Value::retain(env, closure)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_abandoned_join_cannot_acquire_or_republish_a_slot_after_menu_entry() {
+        let since = generation();
+        let held = ahead_slot("same.lua", since).unwrap();
+        clear();
+        assert!(ahead_slot("delayed.lua", since).is_none());
+        let current = ahead_slot("same.lua", generation()).unwrap();
+        assert!(!Arc::ptr_eq(&held, &current));
+        retain(&Default::default(), since);
+        assert!(Arc::ptr_eq(
+            &current,
+            &ahead_slot("same.lua", generation()).unwrap()
+        ));
+        clear();
+    }
 }

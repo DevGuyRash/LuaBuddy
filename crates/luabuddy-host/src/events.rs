@@ -2,6 +2,7 @@ use jni::objects::{GlobalRef, JClass, JFieldID, JMethodID, JObject, JString};
 use jni::signature::{Primitive, ReturnType};
 use jni::sys::{JNIEnv as RawJni, jboolean, jobject, jvalue};
 use jni::{JNIEnv, NativeMethod};
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::sync::OnceLock;
 
@@ -26,6 +27,14 @@ struct WatchedName {
 }
 
 static HANDLER: OnceLock<(Handler, Vec<WatchedName>, Reporter)> = OnceLock::new();
+
+thread_local! {
+    static DISPATCHING_LOAD: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(crate) fn dispatching_load() -> bool {
+    DISPATCHING_LOAD.get()
+}
 
 pub(crate) fn installed() -> bool {
     registered() && HANDLER.get().is_some()
@@ -182,7 +191,7 @@ unsafe extern "system" fn trigger(
         // class and pinned by _class. Its unchanged descriptor accepts these
         // three JVM-supplied reference arguments and returns boolean. No lock
         // is held while game code or nested events execute.
-        let result = unsafe {
+        let mut call_original = || unsafe {
             env.call_method_unchecked(
                 &event,
                 dispatcher.original,
@@ -193,6 +202,14 @@ unsafe extern "system" fn trigger(
                     jvalue { l: arguments },
                 ],
             )
+        };
+        let result = if name == Some("OnLoad") {
+            let previous = DISPATCHING_LOAD.replace(true);
+            let result = call_original();
+            DISPATCHING_LOAD.set(previous);
+            result
+        } else {
+            call_original()
         };
         // Preserve the game's pending exception and omit the normal-return
         // observation, exactly as the former return breakpoints did.

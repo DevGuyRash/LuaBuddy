@@ -147,37 +147,58 @@ impl DiagnosticReport {
                 .map_err(|e| CoreError::new("diagnostics", e.to_string()).at(&temporary))?;
             file.write_all(&text)
                 .map_err(|e| CoreError::new("diagnostics", e.to_string()).at(&temporary))?;
-            fs::rename(&temporary, destination)
-                .map_err(|e| CoreError::new("diagnostics", e.to_string()).at(destination))?;
-            Ok(file)
+            publish(&temporary, destination, file)
+                .map_err(|e| CoreError::new("diagnostics", e.to_string()).at(destination))
         })();
-        match result {
-            // Readers see the whole new report from the rename on. Flushing it to
-            // the disk can take a large part of a second on a busy disk, and the
-            // game waits for this thread, so another thread does that.
-            Ok(file) => {
-                let report = |file: std::io::Result<File>, destination: &Path| {
-                    if let Err(error) = file.and_then(|file| file.sync_all()) {
-                        eprintln!(
-                            "[LuaBuddy] {} could not be flushed to the disk: {error}",
-                            destination.display()
-                        );
-                    }
-                };
-                let owned = destination.to_owned();
-                let started = std::thread::Builder::new()
-                    .name("LuaBuddy diagnostics".into())
-                    .spawn(move || report(Ok(file), &owned));
-                // Without a thread, flush the renamed report here rather than not at all.
-                if started.is_err() {
-                    report(File::open(destination), destination);
-                }
-                Ok(())
-            }
-            Err(error) => {
-                let _ = fs::remove_file(&temporary);
-                Err(error)
-            }
+        if result.is_err() {
+            let _ = fs::remove_file(&temporary);
         }
+        result
+    }
+}
+
+// One worker, and at most one waiting file per destination. Once a newer
+// report replaces it, flushing a still-queued file cannot protect that path.
+fn publish(temporary: &Path, destination: &Path, file: File) -> std::io::Result<()> {
+    use std::sync::{Mutex, PoisonError};
+    static PENDING: Mutex<Option<BTreeMap<PathBuf, File>>> = Mutex::new(None);
+    let mut pending = PENDING.lock().unwrap_or_else(PoisonError::into_inner);
+    // Queue in rename order so an older writer cannot displace the current file.
+    fs::rename(temporary, destination)?;
+    if let Some(queue) = pending.as_mut() {
+        queue.insert(destination.to_owned(), file);
+        return Ok(());
+    }
+    *pending = Some(BTreeMap::from([(destination.to_owned(), file)]));
+    let worker = std::thread::Builder::new()
+        .name("LuaBuddy diagnostics".into())
+        .spawn(|| {
+            loop {
+                let mut pending = PENDING.lock().unwrap_or_else(PoisonError::into_inner);
+                let Some((path, file)) = pending.as_mut().and_then(BTreeMap::pop_first) else {
+                    *pending = None;
+                    return;
+                };
+                drop(pending);
+                flush(&file, &path);
+            }
+        });
+    if worker.is_err() {
+        let files = pending.take().unwrap_or_default();
+        drop(pending);
+        for (path, file) in files {
+            flush(&file, &path);
+        }
+    }
+    Ok(())
+}
+
+fn flush(file: &File, destination: &Path) {
+    if let Err(error) = file.sync_all() {
+        let _ = writeln!(
+            std::io::stderr(),
+            "[LuaBuddy] {} could not be flushed to the disk: {error}",
+            destination.display()
+        );
     }
 }

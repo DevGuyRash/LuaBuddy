@@ -212,7 +212,7 @@ struct Run<'r> {
     spent: Vec<ModId>,
     loaded: Vec<ModId>,
     /// Translations read ahead, added in each mod's shared phase.
-    translations: BTreeMap<ModId, Result<game::Translations>>,
+    translations: BTreeMap<ModId, game::Translations>,
 }
 
 /// Everything the operation reads before it changes anything.
@@ -722,7 +722,25 @@ impl Run<'_> {
         }
     }
 
+    fn running_files(&self, owner: &Owner) -> Result<BTreeSet<String>> {
+        with(self.session_id, |s| {
+            Ok(s.policy
+                .running()
+                .get(&owner.id)
+                .ok_or("Missing running generation")?
+                .sources
+                .iter()
+                .map(|source| script_name(&source.filename))
+                .collect())
+        })
+    }
+
     fn clean_up(&mut self, context: &mut Context<'_, '_>, owner: &Owner) -> Result<CleanupOutcome> {
+        if crate::events::dispatching_load()
+            && !game::callbacks(context, "OnLoad", &self.running_files(owner)?)?.is_empty()
+        {
+            return Err("Retry after OnLoad finishes so removing the running mod's callbacks cannot skip other listeners".into());
+        }
         stage(self.session_id, &owner.id, "cleanup", None)?;
         let cleanup = with(self.session_id, |s| {
             s.cleanup.get(owner).cloned().ok_or_else(|| {
@@ -770,16 +788,7 @@ impl Run<'_> {
         owner: Owner,
         permit: Permit,
     ) -> Result<Permit> {
-        let files = with(self.session_id, |s| {
-            Ok(s.policy
-                .running()
-                .get(&owner.id)
-                .ok_or("Missing running generation")?
-                .sources
-                .iter()
-                .map(|source| script_name(&source.filename))
-                .collect())
-        })?;
+        let files = self.running_files(&owner)?;
         match game::remove_callbacks(context, &files) {
             Ok(removed) => {
                 log::debug(
@@ -989,7 +998,7 @@ impl Run<'_> {
         let prepared = self.translations.remove(id);
         let added = steps.time("translations", || match prepared {
             // Read again here if a preload changed the game's language.
-            Some(prepared) => match game::add_translations(context, &prepared?)? {
+            Some(prepared) => match game::add_translations(context, &prepared)? {
                 Some(added) => Ok(added),
                 None => game::translations(context, &candidate.profile.roots),
             },
@@ -1107,6 +1116,9 @@ impl Run<'_> {
             ("OnGameStart", ReplayEvent::OnGameStart),
             ("OnLoad", ReplayEvent::OnLoad),
         ] {
+            if replay_event == ReplayEvent::OnLoad && crate::events::dispatching_load() {
+                continue;
+            }
             let mut owners = BTreeMap::new();
             for permit in permits {
                 let wanted = permit
@@ -1122,11 +1134,17 @@ impl Run<'_> {
                 }
             }
             let files = owners.keys().cloned().collect();
-            for callback in game::callbacks(context, event, &files)? {
-                let filename = game::callback_filename(context, &callback)?;
+            let callbacks = game::callbacks(context, event, &files)?;
+            for (index, callback) in callbacks.iter().enumerate() {
+                let filename = game::callback_filename(context, callback)?;
                 let Some(owner) = owners.get(&filename) else {
                     continue;
                 };
+                if outcomes.get(&owner.id).is_some_and(|r| r.is_err())
+                    || !game::callback_pending(context, event, callback, &callbacks[index + 1..])?
+                {
+                    continue;
+                }
                 stage(
                     self.session_id,
                     &owner.id,
@@ -1137,14 +1155,9 @@ impl Run<'_> {
                     .map(|required| format!("It needs {required}, which failed"));
                 let result = match failed {
                     Some(error) => Err(error),
-                    None if outcomes.get(&owner.id).is_some_and(|r| r.is_err())
-                        || !game::callback_registered(context, event, &callback)? =>
-                    {
-                        continue;
-                    }
                     None => {
                         let started = Instant::now();
-                        let result = context.call(&callback, &[]).map(|_| ());
+                        let result = context.call(callback, &[]).map(|_| ());
                         log::debug("mod.replay", format!("Delivered {event}"))
                             .about(&owner.id)
                             .took(started.elapsed())
@@ -1272,7 +1285,7 @@ struct Files {
     /// called from other threads.
     compiled: Option<Vec<Precompiled>>,
     /// The mod's translations, read on the same threads.
-    translations: Option<Result<game::Translations>>,
+    translations: Option<game::Translations>,
 }
 
 /// One source compiled away from the game's thread.
@@ -1332,8 +1345,11 @@ fn read_files(
     };
     let mut read: BTreeMap<ModId, Files> = std::thread::scope(|scope| {
         let workers = (0..profiles.len().min(READERS))
-            .map(|_| scope.spawn(work))
+            .map_while(|_| std::thread::Builder::new().spawn_scoped(scope, work).ok())
             .collect::<Vec<_>>();
+        if workers.is_empty() {
+            return work().into_iter().collect();
+        }
         workers
             .into_iter()
             .filter_map(|worker| worker.join().ok())
@@ -1427,7 +1443,9 @@ fn compile_all(vm: &jni::JavaVM, profiles: &[&ResolvedProfile], files: &mut [Fil
         .clamp(1, COMPILERS)
         .min(jobs.len());
     let finished: Vec<(Job, Done)> = std::thread::scope(|scope| {
-        let workers = (0..threads).map(|_| scope.spawn(work)).collect::<Vec<_>>();
+        let workers = (0..threads)
+            .map_while(|_| std::thread::Builder::new().spawn_scoped(scope, work).ok())
+            .collect::<Vec<_>>();
         workers
             .into_iter()
             .filter_map(|worker| worker.join().ok())
@@ -1438,7 +1456,9 @@ fn compile_all(vm: &jni::JavaVM, profiles: &[&ResolvedProfile], files: &mut [Fil
     for (job, done) in finished {
         match (job, done) {
             (Job::Translate(index), Done::Translated(read)) => {
-                files[index].translations = Some(read);
+                // A preload can change the language that failed to parse.
+                // Retry on the game thread with the language actually in use.
+                files[index].translations = read.ok();
             }
             (Job::Compile(index, position), Done::Compiled(chunk)) => {
                 compiled.insert((index, position), chunk);
@@ -1486,12 +1506,13 @@ pub fn precompile(
     active: &BTreeSet<ModId>,
     templates: Option<&Path>,
     threads: usize,
+    since: u64,
 ) -> AheadOfTime {
-    let since = crate::compile::generation();
     let mut texts = Vec::new();
     // A mod that only the game's own start loads is never restored.
     for (profile, roots) in mods
         .iter()
+        .take_while(|_| crate::compile::generation() == since)
         .filter(|(profile, _)| profile.live != Some(LivePolicy::Startup))
     {
         let Ok(mut sources) = scan_sources(profile, roots, active) else {
@@ -1500,46 +1521,55 @@ pub fn precompile(
         let _ = patch(profile, &mut sources, active, templates);
         for source in sources {
             let filename = script_name(&source.filename);
-            let key = crate::compile::key(&filename, &source.text);
-            texts.push((key, filename, source.text));
+            texts.push((filename, source.text));
         }
     }
-    let keys: std::collections::HashSet<_> = texts.iter().map(|(key, _, _)| *key).collect();
-    texts.retain(|(key, _, _)| !crate::compile::known(key));
-    let earlier = keys.len().saturating_sub(texts.len());
-    texts.sort_unstable_by_key(|text| std::cmp::Reverse(text.2.len()));
+    if vm.attach_current_thread_as_daemon().is_err() {
+        return AheadOfTime {
+            compiled: 0,
+            earlier: 0,
+            failed: texts.len(),
+        };
+    }
+    crate::compile::retain(
+        &texts.iter().map(|(name, _)| name.as_str()).collect(),
+        since,
+    );
+    let earlier = AtomicUsize::new(0);
+    texts.sort_unstable_by_key(|text| std::cmp::Reverse(text.1.len()));
     let next = AtomicUsize::new(0);
     let compiled = AtomicUsize::new(0);
     std::thread::scope(|scope| {
         for _ in 0..threads.clamp(1, texts.len().max(1)) {
-            scope.spawn(|| {
+            let worker = std::thread::Builder::new().spawn_scoped(scope, || {
                 // A daemon never holds up the game's exit.
                 let Ok(mut env) = vm.attach_current_thread_as_daemon() else {
                     return;
                 };
                 // A return to the menu releases everything; stop compiling then.
-                while crate::compile::generation() == since
-                    && let Some((_, filename, text)) =
-                        texts.get(next.fetch_add(1, Ordering::Relaxed))
-                {
-                    let chunk = crate::compile::chunk(&mut env, filename, text);
-                    if chunk.prototype.is_ok() {
+                while let Some((filename, text)) = texts.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let Some(slot) = crate::compile::ahead_slot(filename, since) else {
+                        break;
+                    };
+                    let chunk = slot.compile(&mut env, filename, text);
+                    if chunk.reused {
+                        earlier.fetch_add(1, Ordering::Relaxed);
+                    } else if chunk.prototype.is_ok() {
                         compiled.fetch_add(1, Ordering::Relaxed);
                     }
                 }
             });
+            if worker.is_err() {
+                break;
+            }
         }
     });
-    // Whatever this selection no longer reads is released, on an attached
-    // thread so that deleting the references needs no attachment each.
-    if vm.attach_current_thread_as_daemon().is_ok() {
-        crate::compile::retain(&keys, since);
-    }
+    let earlier = earlier.into_inner();
     let compiled = compiled.into_inner();
     AheadOfTime {
         compiled,
         earlier,
-        failed: texts.len() - compiled,
+        failed: texts.len() - compiled - earlier,
     }
 }
 
@@ -1768,9 +1798,10 @@ fn replay(context: &mut Context<'_, '_>, event: &str, sources: &[Source]) -> Res
         .map(|source| script_name(&source.filename))
         .collect();
     let mut ran = 0;
-    for callback in game::callbacks(context, event, &files)? {
-        if game::callback_registered(context, event, &callback)? {
-            context.call(&callback, &[])?;
+    let callbacks = game::callbacks(context, event, &files)?;
+    for (index, callback) in callbacks.iter().enumerate() {
+        if game::callback_pending(context, event, callback, &callbacks[index + 1..])? {
+            context.call(callback, &[])?;
             ran += 1;
         }
     }
