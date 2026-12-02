@@ -1,6 +1,6 @@
 use crate::jvmti::{CallbackEnv, Jvmti};
 use jni::objects::GlobalRef;
-use jni::objects::{JClass, JObject};
+use jni::objects::{JClass, JObject, JValue};
 use jni::sys::{JNIEnv as RawJni, jclass, jobject};
 use jni::{JNIEnv, NativeMethod};
 use std::ffi::{CStr, c_char, c_void};
@@ -32,6 +32,25 @@ pub(crate) fn event_ready() -> bool {
 
 pub(crate) fn workshop_ready() -> bool {
     REGISTERED.load(Ordering::Acquire) & WORKSHOP != 0
+}
+
+pub(crate) fn loaded_system_class<'a>(
+    env: &mut JNIEnv<'a>,
+    name: &str,
+) -> jni::errors::Result<JClass<'a>> {
+    let loader = LOADER
+        .get()
+        .ok_or(jni::errors::Error::NullPtr("system game classloader"))?;
+    let name = env.new_string(name)?;
+    let class = env
+        .call_method(
+            loader.as_obj(),
+            "findLoadedClass",
+            "(Ljava/lang/String;)Ljava/lang/Class;",
+            &[JValue::Object(&name)],
+        )?
+        .l()?;
+    Ok(JClass::from(class))
 }
 
 /// Stops each class notification once no bridge target can still need it:
