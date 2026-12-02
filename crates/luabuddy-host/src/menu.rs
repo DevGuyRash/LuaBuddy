@@ -6,9 +6,9 @@
 //! is then missing there until the game restarts. A profile with `menu=true`
 //! opts its mod in: when that mod is in the game's own mod list but not running
 //! on such a menu, LuaBuddy has the game reload the menu with the player's own
-//! list, as the game itself does when the player backs out of a server's spawn
-//! screen. That reload starts as no client, so it never asks again; its menu
-//! reports a mod it still did not bring.
+//! list, with the arguments the game itself uses when the player backs out of
+//! a server's spawn screen. That reload starts as no client, so it never asks
+//! again; its menu reports a mod it still did not bring.
 
 use crate::{
     activation, game, log,
@@ -45,9 +45,10 @@ pub fn pending() -> bool {
 /// one delayed reload and clears it only when it runs it, so a request that a
 /// join or another environment overtook would otherwise run later, out of turn.
 fn withdraw(context: &mut Context<'_, '_>) -> Result<()> {
-    if !PENDING.swap(false, Ordering::Relaxed) {
+    if !PENDING.load(Ordering::Relaxed) {
         return Ok(());
     }
+    // Cleared only once the slot has been read, so a failure retries later.
     context.jni(|env| {
         let core = core(env)?;
         let held = |env: &mut JNIEnv<'_>, field: &str| -> jni::errors::Result<Option<String>> {
@@ -73,7 +74,9 @@ fn withdraw(context: &mut Context<'_, '_>) -> Result<()> {
             )?;
         }
         Ok(())
-    })
+    })?;
+    PENDING.store(false, Ordering::Relaxed);
+    Ok(())
 }
 
 fn core<'local>(env: &mut JNIEnv<'local>) -> jni::errors::Result<JObject<'local>> {
@@ -86,9 +89,11 @@ fn core<'local>(env: &mut JNIEnv<'local>) -> jni::errors::Result<JObject<'local>
     .l()
 }
 
-/// After each menu frame's `OnFETick` while a reload waits: a join started in
-/// that frame makes the game a client, and the reload would then load the
-/// server's mods into the join, so it is withdrawn.
+/// After a menu frame's `OnFETick` while a reload waits: a join a tick handler
+/// started makes the game a client, and the reload would then load the
+/// server's mods into the join, so it is withdrawn. The game dispatches the
+/// event only when some Lua registered a handler for it, which a mod joining
+/// from the menu's tick has.
 pub fn frame(context: &mut Context<'_, '_>) {
     if game::client(context).unwrap_or(false)
         && let Err(error) = withdraw(context)
