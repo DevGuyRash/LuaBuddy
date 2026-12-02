@@ -2,7 +2,7 @@
 
 use super::{
     Event, activity, callback,
-    catalog::Catalog,
+    catalog::{Catalog, shown, shown_name},
     entry, kit, menu,
     model::{
         self, Act, Block, ItemView, ModView, Node, Requirement, Runtime, Section, State,
@@ -29,6 +29,7 @@ use luabuddy_core::{
 use serde_json::{Value as Json, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -52,7 +53,8 @@ const AGES_ADVANCE: Duration = Duration::from_secs(30);
 pub enum Key {
     Header(Section),
     Mod(ModId),
-    Folder(String),
+    /// What could not be read and where; the same path can be both.
+    Folder(Unread, PathBuf),
     Item(u64),
     /// A supported mod that is not installed yet.
     Supported(ModId),
@@ -785,13 +787,11 @@ impl Screen {
                 },
             });
         }
-        let unreadable = self.live.unreadable.iter().map(|(file, _)| {
-            (
-                Section::Attention,
-                file.to_string_lossy().into_owned(),
-                Unread::Selection,
-            )
-        });
+        let unreadable = self
+            .live
+            .unreadable
+            .iter()
+            .map(|(file, _)| (Section::Attention, file.clone(), Unread::Selection));
         let broken = self.catalog.broken.iter().map(|broken| {
             (
                 Section::Unavailable,
@@ -800,10 +800,10 @@ impl Screen {
             )
         });
         for (section, path, kind) in unreadable.chain(broken) {
-            let name = last_component(&path).to_owned();
+            let name = shown_name(&path);
             if filter.is_empty() || name.to_lowercase().contains(&filter) {
                 sections.entry(section).or_default().push(Row {
-                    key: Key::Folder(path),
+                    key: Key::Folder(kind, path),
                     text: name,
                     face: Face::Item {
                         status: kind.status().into(),
@@ -976,37 +976,48 @@ impl Screen {
                 }
                 self.orientation()
             }
-            Some(Key::Folder(directory)) => {
-                let selection = self
-                    .live
-                    .unreadable
-                    .iter()
-                    .find(|(file, _)| file.to_string_lossy() == directory.as_str());
-                let (kind, reason) = match selection {
-                    Some((_, reason)) => (Unread::Selection, reason.clone()),
-                    None => (
-                        Unread::Folder,
-                        self.catalog
-                            .broken
-                            .iter()
-                            .find(|broken| broken.directory == directory)
-                            .map(|broken| broken.reason.clone())
-                            .unwrap_or_default(),
-                    ),
+            Some(Key::Folder(kind, directory)) => {
+                let reason = match kind {
+                    Unread::Selection => self
+                        .live
+                        .unreadable
+                        .iter()
+                        .find(|(file, _)| *file == directory)
+                        .map(|(_, reason)| reason.clone()),
+                    Unread::Folder => self
+                        .catalog
+                        .broken
+                        .iter()
+                        .find(|broken| broken.directory == directory)
+                        .map(|broken| broken.reason.clone()),
+                }
+                .unwrap_or_default();
+                let shown = shown(&directory);
+                // Text carries only a valid Unicode path intact, so the desktop
+                // and clipboard get nothing rather than a different path.
+                menu = match (
+                    directory.to_str(),
+                    directory.parent().and_then(Path::to_str),
+                ) {
+                    (Some(exact), _) => vec![
+                        Node::act(
+                            "Open folder",
+                            Act::OpenFolder(containing_folder(&directory)),
+                        ),
+                        Node::act("Copy path", Act::Copy(exact.to_owned(), "Path copied.")),
+                    ],
+                    // A selection file's folder is the one every other selection opens.
+                    (None, Some(parent)) if kind == Unread::Selection => {
+                        vec![Node::act("Open folder", Act::OpenFolder(parent.to_owned()))]
+                    }
+                    (None, _) => Vec::new(),
                 };
-                menu = vec![
-                    Node::act(
-                        "Open folder",
-                        Act::OpenFolder(containing_folder(&directory)),
-                    ),
-                    Node::act("Copy path", Act::Copy(directory.clone(), "Path copied.")),
-                ];
                 vec![
-                    Block::Title(last_component(&directory).to_owned()),
+                    Block::Title(shown_name(&directory)),
                     Block::Status(kind.tone(), kind.status().into()),
                     Block::Text(Tone::Normal, reason),
                     Block::Heading("Details".into()),
-                    Block::Fact("Path".into(), Tone::Muted, directory),
+                    Block::Fact("Path".into(), Tone::Muted, shown),
                 ]
             }
             Some(Key::Supported(id)) => {
@@ -1699,11 +1710,11 @@ struct PressMeaning {
 }
 
 /// Something listed that could not be read.
-#[derive(Clone, Copy)]
-enum Unread {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Unread {
     /// A selection file: the player's own choice is in doubt.
     Selection,
-    /// A mod folder the game itself can't read.
+    /// A mod folder that LuaBuddy or the game can't read.
     Folder,
 }
 
@@ -1711,7 +1722,7 @@ impl Unread {
     fn status(self) -> &'static str {
         match self {
             Self::Selection => "This selection file can't be read",
-            Self::Folder => "The game can't read this folder",
+            Self::Folder => "This folder can't be read",
         }
     }
 
@@ -1721,11 +1732,6 @@ impl Unread {
             Self::Folder => Tone::Warning,
         }
     }
-}
-
-/// The last part of a path, whichever separator it uses.
-fn last_component(path: &str) -> &str {
-    path.rsplit(['/', '\\']).next().unwrap_or(path)
 }
 
 fn note(text: &str) -> Row<Key> {

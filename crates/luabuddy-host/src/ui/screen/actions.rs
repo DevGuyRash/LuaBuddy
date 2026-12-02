@@ -593,11 +593,11 @@ pub(super) fn open_folder(context: &mut Context<'_, '_>, directory: &str) -> Res
     Ok(())
 }
 
-pub(super) fn containing_folder(path: &str) -> String {
-    let path = std::path::Path::new(path);
-    if path.is_dir() {
-        path.to_string_lossy().into_owned()
+pub(super) fn containing_folder(path: &std::path::Path) -> String {
+    let folder = if path.is_dir() {
+        path
     } else {
-        path.parent().unwrap_or(path).to_string_lossy().into_owned()
-    }
+        path.parent().unwrap_or(path)
+    };
+    folder.to_string_lossy().into_owned()
 }

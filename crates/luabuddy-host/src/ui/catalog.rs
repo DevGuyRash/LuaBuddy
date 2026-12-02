@@ -12,7 +12,7 @@ use jni::objects::JValue;
 use luabuddy_core::{ModId, Profile};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    path::PathBuf,
+    path::{Path, PathBuf},
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -37,7 +37,7 @@ pub struct Mod {
 /// A folder that should hold a mod but that the game could not read as one.
 #[derive(Clone)]
 pub struct Broken {
-    pub directory: String,
+    pub directory: PathBuf,
     pub reason: String,
 }
 
@@ -81,12 +81,14 @@ impl Catalog {
             // that is not valid Unicode cannot carry intact. Its lossy spelling
             // stays out of `seen` so it cannot hide a real folder of that name.
             let Some(name) = folder.to_str() else {
-                let directory = folder.to_string_lossy().into_owned();
                 let reason = "LuaBuddy can't read a folder whose name is not valid Unicode. Rename the folder to use this mod.".to_owned();
                 crate::log::warn("catalog.unreadable", reason.clone())
-                    .with(serde_json::json!({ "folder": directory }))
+                    .with(serde_json::json!({ "folder": shown(&folder) }))
                     .write();
-                broken.push(Broken { directory, reason });
+                broken.push(Broken {
+                    directory: folder,
+                    reason,
+                });
                 continue;
             };
             if seen.insert(name.to_owned()) {
@@ -131,7 +133,10 @@ impl Catalog {
                     crate::log::warn("catalog.unreadable", reason.clone())
                         .with(serde_json::json!({ "folder": directory }))
                         .write();
-                    self.broken.push(Broken { directory, reason });
+                    self.broken.push(Broken {
+                        directory: PathBuf::from(directory),
+                        reason,
+                    });
                 }
             }
             if started.elapsed() >= budget {
@@ -418,5 +423,64 @@ fn game_version(
         Ok(None)
     } else {
         context.text(&value).map(Some)
+    }
+}
+
+/// A path as text, with each component that is not valid Unicode escaped so
+/// that folders whose names differ only there still read differently.
+pub fn shown(path: &Path) -> String {
+    if let Some(text) = path.to_str() {
+        return text.to_owned();
+    }
+    let mut escaped = PathBuf::new();
+    for part in path.components() {
+        escaped.push(escape(part.as_os_str()));
+    }
+    escaped.to_string_lossy().into_owned()
+}
+
+/// The last component, shown the same way.
+pub fn shown_name(path: &Path) -> String {
+    match path.to_str() {
+        Some(text) => text.rsplit(['/', '\\']).next().unwrap_or(text).to_owned(),
+        None => path.file_name().map_or_else(|| shown(path), escape),
+    }
+}
+
+fn escape(part: &std::ffi::OsStr) -> String {
+    match part.to_str() {
+        Some(text) => text.to_owned(),
+        None => {
+            let quoted = format!("{part:?}");
+            let inner = quoted.strip_prefix('"').unwrap_or(&quoted);
+            inner.strip_suffix('"').unwrap_or(inner).to_owned()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{shown, shown_name};
+    use std::path::Path;
+
+    #[test]
+    fn valid_paths_read_as_before() {
+        let path = Path::new("/mods/team\\broken.properties");
+        assert_eq!(shown(path), "/mods/team\\broken.properties");
+        assert_eq!(shown_name(path), "broken.properties");
+        assert_eq!(shown_name(Path::new("C:\\mods\\Fox Lab")), "Fox Lab");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn invalid_bytes_are_escaped_and_keep_names_apart() {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+        let ff = Path::new(OsStr::from_bytes(b"/mods/Bad\xffName"));
+        let fe = Path::new(OsStr::from_bytes(b"/mods/Bad\xfeName"));
+        assert_eq!(shown(ff), "/mods/Bad\\xFFName");
+        assert_eq!(shown_name(ff), "Bad\\xFFName");
+        assert_eq!(shown_name(fe), "Bad\\xFEName");
+        let quoted = Path::new(OsStr::from_bytes(b"/mods/Bad\xff\""));
+        assert_eq!(shown_name(quoted), "Bad\\xFF\\\"");
     }
 }
