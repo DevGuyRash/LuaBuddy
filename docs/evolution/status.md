@@ -4,7 +4,7 @@ The original user request is preserved in [request.md](request.md). This documen
 
 ## Current native-only policy
 
-The user later instructed, "I'd prefer to purge it out completely. No historical compatibility". The current source removes ZombieBuddy-specific launcher handling, old namespace aliases, Lua-hook conversion, and the migration catalog. Profiles accept the supported declarative fields and compiled Rust hooks. Unknown options, including `plugin`, are rejected. Packages accept only direct `.properties` templates beneath `profiles/`. Native repair, update, rollback, recovery, and uninstall remain supported.
+The user later instructed, "I'd prefer to purge it out completely. No historical compatibility". The current source omits old namespace aliases, Lua-hook conversion and the migration catalog. The installer recognizes legacy launcher arguments when building the site override. Profiles accept the supported declarative fields and compiled Rust hooks. Unknown options, including `plugin`, are rejected. Packages accept direct `.properties` templates and associated `<hook>.patch` files beneath `profiles/`. Native repair, update, rollback, recovery, and uninstall remain supported.
 
 The migration timeline below retains its original artifact identities and observations. Earlier conversion and preservation behavior is historical evidence, not a promise made by the current installer. The native-only purge has its own build, installation, and verification scope.
 

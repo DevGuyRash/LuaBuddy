@@ -72,7 +72,7 @@ Final installer review reproduced an A → B → rollback path where the launche
 
 ## Native-only purge
 
-The user later requested a complete purge with no historical compatibility. The current source removes old Java-agent classification, predecessor aliases, executable Lua-hook conversion, the migration catalog, and migration-only result fields. Obsolete profile options are rejected through ordinary strict validation. Native repair, update, rollback, recovery, and uninstall remain supported, and unrelated JVM settings remain preserved.
+The user later requested a complete purge with no historical compatibility. That build removed old Java-agent classification, predecessor aliases, executable Lua-hook conversion, the migration catalog, and migration-only result fields. Obsolete profile options are rejected through ordinary strict validation. Native repair, update, rollback, recovery, and uninstall remain supported, and unrelated JVM settings remain preserved.
 
 The actual installation's old base-launcher agent argument, Java payloads, old first-party Lua hook files, duplicate plugin assignments, migration catalogs, legacy restoration copies, and pre-purge rollback target were removed. All 24 current Rust profiles and settings were preserved. A catalog-free native package is selected for the next normal Steam launch. Resources still mapped by the running Rust process are retained for that session, without retaining a legacy rollback target or controlling the game.
 

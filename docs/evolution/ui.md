@@ -8,7 +8,7 @@ A **LUABUDDY** line joins the game's main menu and pause menu beside the game's 
 
 ## The window
 
-**My mods** lists every installed mod identity and every enabled profile, grouped by section: needs attention, running, waiting for a server or ready to load, next launch, off, loaded by the game or server, and folders the game can't read. The last two start folded. Section titles carry the state, so a row's second line repeats it only when the row differs, and otherwise shows version and author. Mods are read through the game's metadata parser a few at a time per frame, so opening takes milliseconds however many mods are installed.
+**My mods** lists every installed mod identity and every enabled profile, grouped by section: needs attention, running, waiting for a server or ready to load, next launch, off, loaded by the game or server, and folders the game can't read. The last two start folded. Section titles carry the state, so a row's second line repeats it only when the row differs, and otherwise shows version and author. Mods are read through the game's metadata parser a few at a time per frame.
 
 Selecting a mod shows a page with its state, the reason for it and what resolves it, the error for a failure, what late loading can't activate, its requirements and their states, Workshop state, folder, and its description with Workshop BBCode and the game's rich-text commands removed. The page is drawn directly rather than as rich text, so upstream text cannot inject formatting.
 

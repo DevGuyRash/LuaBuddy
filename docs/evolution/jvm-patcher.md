@@ -2,7 +2,7 @@
 
 `luabuddy_host::patcher::JvmPatcher` connects the reusable Rust registry to actual JVMTI breakpoints. The agent initializes this adapter with the same JVMTI environment that owns its capabilities and callbacks. Calling JVM `GetEnv` again would create a separate JVMTI environment, so the adapter never reacquires one during activation.
 
-The product agent requests `can_generate_breakpoint_events`, `can_access_local_variables`, and `can_force_early_return` at `Agent_OnLoad` only when the extension store holds an enabled approval. HotSpot grants these capabilities only during startup, and holding them makes it compile the whole game less efficiently even when no breakpoint is set. Without them, the adapter advertises no hook kinds and refuses installation with a restart reason.
+The product agent requests `can_generate_breakpoint_events`, `can_access_local_variables`, and `can_force_early_return` at `Agent_OnLoad` when the extension store holds an enabled approval or JVMTI cannot read the store-location properties. HotSpot grants these capabilities only during startup, and holding them makes it compile the whole game less efficiently even when no breakpoint is set. Without them, the adapter advertises no hook kinds and refuses installation with a restart reason.
 
 ## Implemented operations
 

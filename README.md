@@ -43,7 +43,7 @@ Choose **LUABUDDY** in the game's main menu or pause menu, or **Open LuaBuddy** 
 
 **My mods** groups every installed mod by what it needs from you: **Needs attention**, **Running**, **Loads when you join a server** (or **On, not loaded yet** while connected), **Next launch**, and **Off**. Mods the game or server already loaded and folders it can't read are folded away until opened. Select a mod to see why it is in its state and what resolves it. The button under its details is the one action that fits that mod where you are, such as **Turn on** in the menu, **Load now** on a server, **Try again** after a failure that ran no code, or **Reload** for a mod with a cleanup contract. Right-click a mod, or choose **More...**, for every other action that applies to it. Actions that don't apply aren't offered.
 
-Turning a mod on also turns on the mods it needs. Turning off a mod that others need offers to turn those off with it. **Start with the game** changes the game's own mod list for the next launch, which mods with maps, scripts or other startup-only content need. **Supported** lists every mod LuaBuddy has a profile for, installed or not. Choose one you don't have and press **Enable**: LuaBuddy subscribes to it and the Workshop items its page says it needs, downloads them, then turns it on, and loads it at once when you are on a server. Steam keeps it updated from then on. Keep the window open, or open it again, until it finishes. Without Steam, **Enable** becomes **Open its page**. **Workshop** browses subscriptions or the whole Workshop through the game's Steam client and downloads items; it appears only when Steam is available. **Activity** shows what LuaBuddy did, newest first, with every step of an action when you search. **Tools** holds rescanning, native extensions when you have any, and the log folder. See [common tasks](docs/workflows.md).
+Turning a mod on also turns on the mods it needs. Turning off a mod that others need offers to turn those off with it. **Start with the game** changes the game's own mod list for the next launch, which mods with maps, scripts or other startup-only content need. **Supported** lists bundled templates that declare a Workshop `item`, installed or not. Choose one you don't have and press **Enable**: LuaBuddy subscribes to it and the Workshop items its page says it needs, downloads them, then turns it on, and loads it at once when you are on a server. Steam keeps it updated from then on. Keep the window open, or open it again, until it finishes. Without Steam, **Enable** becomes **Open its page**. **Workshop** browses subscriptions or the whole Workshop through the game's Steam client and downloads items; it appears only when Steam is available. **Activity** shows what LuaBuddy did, newest first, with every step of an action when you search. **Tools** holds rescanning, native extensions when you have any, and the log folder. See [common tasks](docs/workflows.md).
 
 LuaBuddy records each action as an intent, its steps and its outcome in `LuaBuddy/journal.jsonl` beneath the game cache, with timings and the surrounding player and world state. Notable entries also appear in the game's own `console.txt`. `diagnostics.json` beside it describes the state the last operation left.
 
@@ -53,7 +53,7 @@ Local mods use the game's native discovery or an explicit `path=` root. A Build 
 
 ## Select optional integrations
 
-The table lists the templates in this source checkout. The published **v0.1.0-rc.9 Linux archive** and the current Workshop package contain all 28 templates listed here; the rc.3 archive lacked **Auto Share Map Markers**, **PourIntoContainer**, and **Shelf Aware!**. Check an extracted package's `profiles/` directory to see what it includes. Unlisted mods can still be selected by native ID, but a profile without a template has no exclusions or other compatibility settings.
+The table lists the templates in this source checkout. The published **v0.1.0-rc.9 Linux archive** and the current Workshop package contain all 28 templates listed here; the rc.3 archive lacked **Auto Share Map Markers**, **PourIntoContainer**, **Shelf Aware!**, and **Second Nature**. Check an extracted package's `profiles/` directory to see what it includes. Unlisted mods can still be selected by native ID, but a profile without a template has no exclusions or other compatibility settings.
 
 Install the upstream content and choose only the integrations you want. Native dependency metadata remains authoritative. Select additional dependency profiles only when the server or native loader does not already supply them.
 
@@ -108,7 +108,7 @@ id=Example
 
 Profiles support native-root discovery or an explicit `path`, dependency and optional ordering metadata, source exclusions, preloads, scoped replay, opt-in mounting, explicit live-loading policy, Rust hook identifiers, and a bounded upstream cleanup path. See the [profile and lifecycle reference](docs/runtime.md).
 
-Custom first-party integration logic belongs in a compiled Rust hook or an explicitly enabled Rust extension. Fixes to a mod's own source go in a separate [patch file](docs/runtime.md#patch-files) that belongs to that mod, never in LuaBuddy's code: a bundled integration ships `<hook>.patch` beside its template, and your profile can name your own with `patch=`. LuaBuddy's Rust engine applies the exact edits in memory and runs the published file when they no longer match. The installer does not translate old Lua hook files or import their configuration.
+Custom first-party integration logic belongs in a compiled Rust hook or an explicitly enabled Rust extension. Fixes to a mod's own source go in a separate [patch file](docs/runtime.md#patch-files) that belongs to that mod, never in LuaBuddy's code: a bundled integration ships `<hook>.patch` beside its template, and your profile can name your own with `patch=`. LuaBuddy's Rust engine applies exact edits in memory and skips a patch when its edits no longer match. The installer does not translate old Lua hook files or import their configuration.
 
 ## Develop patches and extensions
 
@@ -121,9 +121,9 @@ Compiled Rust extensions use a versioned C ABI. Loading requires exact artifact,
 Run the portable aggregate without proprietary game files, or supply a supported installed game for native proofs.
 
 ```sh
-cargo xtask check --portable --offline
-cargo xtask check --offline --game-dir /path/to/ProjectZomboid
-cargo xtask check --offline --audit --game-dir /path/to/ProjectZomboid
+cargo --offline xtask check --portable --offline
+cargo --offline xtask check --offline --game-dir /path/to/ProjectZomboid
+cargo --offline xtask check --offline --audit --game-dir /path/to/ProjectZomboid
 ```
 
-An offline build needs the locked dependencies and advisory database already cached. [Verification](docs/verification.md) describes fetching those development inputs, evidence, exact proof scope, and separate graphical and performance gates. The [migration verification report](docs/evolution/verification-report.md) and [behavior ledger](docs/evolution/behavior.md) record earlier artifact-specific results; the [original migration request](docs/evolution/request.md) describes goals rather than shipped features. The [rc.3 event-dispatch benchmark](docs/evolution/event-dispatch.md) covers a headless workload, not game FPS. [Publishing](docs/publishing.md) covers the release and Workshop listing.
+An offline build needs the locked dependencies already cached. The optional offline audit also needs a cached advisory database. [Verification](docs/verification.md) describes fetching those development inputs, evidence, exact proof scope, and separate graphical and performance gates. The [migration verification report](docs/evolution/verification-report.md) and [behavior ledger](docs/evolution/behavior.md) record earlier artifact-specific results; the [original migration request](docs/evolution/request.md) describes goals rather than shipped features. The [rc.3 event-dispatch benchmark](docs/evolution/event-dispatch.md) covers a headless workload, not game FPS. [Publishing](docs/publishing.md) covers the release and Workshop listing.

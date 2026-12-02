@@ -1,6 +1,6 @@
 # Use LuaBuddy for common tasks
 
-Choose **LUABUDDY** in the game's main menu or pause menu, or **Open LuaBuddy** under **Options > Mods**. These in-game workflows describe the verified native Linux client. The [experimental Windows x64 build](windows-cli.md) has no verified game session or in-manager Workshop browsing/downloads. Select a mod to see its state; the button under its details is the action that fits it where you are, and **More...** or right-click offers the others. Apply or cancel pending Options edits before changing a selection.
+Choose **LUABUDDY** in the game's main menu or pause menu, or **Open LuaBuddy** under **Options > Mods**. These in-game workflows describe the verified native Linux client. The [experimental Windows x64 build](windows-cli.md) implements Workshop browsing and downloads, but its in-game session and live account actions remain unverified. Select a mod to see its state; the button under its details is the action that fits it where you are, and **More...** or right-click offers the others. Apply or cancel pending Options edits before changing a selection.
 
 ## Test an installed local mod
 
@@ -62,7 +62,7 @@ luabuddy deselect --mod Example --once
 
 ## Enable a supported mod
 
-1. Open **Supported**. It lists every mod LuaBuddy has a profile for. Installed mods show their state as in **My mods**; the others read **Not installed**.
+1. Open **Supported**. It lists bundled templates that declare a Workshop `item`. Installed mods show their state as in **My mods**; the others read **Not installed**.
 2. Select one to see what it is, its size, and how many other Workshop items it needs.
 3. Choose **Enable**. LuaBuddy subscribes to it and those items with your Steam account and downloads them one after another; the status line follows each download. Keep the window open, or open it again, until it finishes.
 4. When they arrive, LuaBuddy reads your mod folders again, fetches any other supported mod it requires, and turns it on. On a server it loads at once; in the menu it loads when you join. A mod that must start with the game is added to the game's mod list for the next launch instead.
@@ -70,7 +70,7 @@ luabuddy deselect --mod Example --once
 
 ## Download and select a Workshop mod
 
-1. Open **Workshop**. **Subscribed** lists your subscriptions and filters them as you type; **All of the Workshop** searches Steam. Scroll to the end for more results.
+1. Open **Workshop**. **Subscribed** lists your subscriptions and filters them as you type; **All of the Workshop** searches Steam after a 400 ms typing pause. Queries have a 45-second timeout. Scroll to the end for the next page of up to 50 items.
 2. Select an item to read its description, size, and what it needs. **Open its page** shows the author's page in the Steam overlay or your browser; when neither is available the link is copied.
 3. Choose **Subscribe and download**, or **Download the update** when one is available. The status line follows the download. A download that stops advancing for 90 seconds is reported; Steam may still continue it.
 4. When it finishes, LuaBuddy reads your mod folders again. Choose **Show in My mods** to find what the item installed; one item can contain several mods.
@@ -84,7 +84,7 @@ luabuddy deselect --mod Example --once
 
 1. Select the mod. **What went wrong** gives the reason, with the file and line for a script error. **Copy > The full error** copies it with its Lua and Java traces.
 2. Open **Activity**. Each action is one row with its outcome; search to see every step, such as what was decided, how long each part took, which callbacks and globals a mod added, and the player's state at the time.
-3. Use **Tools > Open the log folder** for `journal.jsonl`, the full record across game sessions, and `diagnostics.json`, the state the last operation left.
+3. Use **Tools > Open the log folder** for `journal.jsonl`, the current record across game sessions (the preceding 8 MiB segment is in `journal.previous.jsonl`), and `diagnostics.json`, the state the last operation left.
 4. **Tools > Native extensions** appears when you have approved extensions. **Retry waiting patches** retries code you already approved; it approves nothing new. An extension you enable while the game runs activates when you next start the game.
 
 ```sh
