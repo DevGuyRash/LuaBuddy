@@ -8,5 +8,7 @@ license.workspace = true
 [dependencies]
 serde.workspace = true
 sha2.workspace = true
-serde_json.workspace = true
 libloading = "=0.8.9"
+
+[dev-dependencies]
+serde_json.workspace = true

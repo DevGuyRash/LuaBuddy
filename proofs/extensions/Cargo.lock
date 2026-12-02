@@ -194,7 +194,6 @@ version = "0.1.0-rc.11"
 dependencies = [
  "libloading 0.8.9",
  "serde",
- "serde_json",
  "sha2",
 ]
 

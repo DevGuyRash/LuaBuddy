@@ -165,16 +165,6 @@ fn declaration_or_catalog(path: &Path) -> bool {
         || text.starts_with("crates/") && text.ends_with("Cargo.toml")
 }
 
-fn source_candidate(path: &Path) -> bool {
-    let text = path.to_string_lossy();
-    declaration_or_catalog(path)
-        || text.starts_with("crates/")
-        || text.starts_with("profiles/")
-        || text.starts_with("licenses/")
-        || text.starts_with("proofs/")
-        || text.starts_with("xtask/")
-}
-
 fn source_files(source: &Path) -> Result<Vec<PathBuf>> {
     let output = Command::new("git")
         .args([
@@ -193,9 +183,6 @@ fn source_files(source: &Path) -> Result<Vec<PathBuf>> {
     let mut result = Vec::new();
     for name in text.split('\0').filter(|name| !name.is_empty()) {
         let path = PathBuf::from(name);
-        if !source_candidate(&path) {
-            continue;
-        }
         let full = source.join(&path);
         match fs::symlink_metadata(&full) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
