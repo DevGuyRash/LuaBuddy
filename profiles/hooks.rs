@@ -113,6 +113,14 @@ pub fn after(
             }) {
                 let files = [source.filename.to_string_lossy().replace('\\', "/")].into();
                 let callbacks = game::callbacks(context, "OnCreatePlayer", &files)?;
+                if callbacks.is_empty() {
+                    log::warn(
+                        "mod.unexpected",
+                        "Better Crafting registered no OnCreatePlayer callback; cross-save favourites may not bind until reconnect",
+                    )
+                    .about(&owner.id)
+                    .write();
+                }
                 for slot in players(context)? {
                     let args = std::slice::from_ref(&slot);
                     if first(context.call_global("getPlayerData", args)?).is_nil() {
@@ -121,7 +129,18 @@ pub fn after(
                     let player = first(context.call_global("getSpecificPlayer", args)?);
                     if !player.is_nil() {
                         for callback in &callbacks {
-                            context.call(callback, &[slot.clone(), player.clone()])?;
+                            // As the game's own dispatch would, a failing callback is
+                            // reported without failing a mod whose code already runs.
+                            if let Err(error) =
+                                context.call(callback, &[slot.clone(), player.clone()])
+                            {
+                                log::warn(
+                                    "mod.unexpected",
+                                    format!("Better Crafting could not bind cross-save favourites: {error}"),
+                                )
+                                .about(&owner.id)
+                                .write();
+                            }
                         }
                     }
                 }
