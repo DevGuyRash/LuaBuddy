@@ -42,11 +42,14 @@ pub(super) fn same_directory(left: &Path, right: &Path) -> bool {
                 size_of::<FILE_ID_INFO>() as u32,
             )
         };
-        (ok != 0).then(|| {
-            // SAFETY: the successful call initialized the complete structure.
-            let info = unsafe { info.assume_init() };
-            (info.VolumeSerialNumber, info.FileId.Identifier)
-        })
+        (ok != 0)
+            .then(|| {
+                // SAFETY: the successful call initialized the complete structure.
+                let info = unsafe { info.assume_init() };
+                (info.VolumeSerialNumber, info.FileId.Identifier)
+            })
+            // Volumes without file IDs report zeros, which would match any directory.
+            .filter(|(volume, id)| *volume != 0 && id.iter().any(|byte| *byte != 0))
     };
     identity(&left).is_some_and(|id| Some(id) == identity(&right))
 }

@@ -78,7 +78,7 @@ try {
     $null = Invoke-LuaBuddyCli @('uninstall','--game-dir',$game)
     Check (!(Test-Path -LiteralPath $site) -and !(Test-Path -LiteralPath $receipt)) 'Removal left an override or receipt'
     Check (!(Test-Path -LiteralPath $dll) -and !(Test-Path -LiteralPath $update.runtime)) 'Removal left a generation DLL'
-    Check (!(Invoke-LuaBuddyCli @('recover','--game-dir',$game)).recovered) 'Removal left an unfinished transaction'
+    Check (!(Test-Path -LiteralPath (Join-Path $game '.luabuddy/native-install.lock'))) 'Removal left an active installer lock'
     Check (((Hash $base) -ceq $baseHash) -and ((Hash $sentinel) -ceq $sentinelHash)) 'Removal changed vendor config or personal profile'
     Check (!(Invoke-LuaBuddyCli @('uninstall','--game-dir',$game)).changed) 'Repeated uninstall was not a no-op'
     Write-Host "PASS Windows release package, empty selection, installed DLL startup, update/rollback, reversible uninstall, preserved base and personal files; SHA256=$packageHash"
