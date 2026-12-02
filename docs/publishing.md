@@ -18,6 +18,12 @@ target/release/luabuddy package --runtime target/release/libluabuddy_host.so --p
 target/release/luabuddy verify-package --package dist/LuaBuddy-linux-x86_64
 ```
 
+Run the native proofs against these exact files before claiming that a release passed them. Without `--runtime`, `--cli`, and `--package`, `cargo xtask check` tests the debug build in `target/debug` and packages its own copy, so its result does not describe the release bytes. With them, the aggregate requires the package's runtime and CLI to match the tested files. Record the passed and not-run checks, with those hashes, in the release's `build-provenance.json`.
+
+```sh
+cargo xtask check --offline --audit --game-dir /path/to/ProjectZomboid --runtime target/release/libluabuddy_host.so --cli target/release/luabuddy --package dist/LuaBuddy-linux-x86_64
+```
+
 An offline build needs the locked dependencies already cached. The first graphical setup shipped in `v0.1.0-rc.2`; [v0.1.0-rc.11](https://github.com/DevGuyRash/LuaBuddy/releases/tag/v0.1.0-rc.11) includes the Linux archive, SHA256SUMS, install guide, and build provenance. Mark candidates as prereleases. Compare the release assets and packaged `profiles/` with the source checkout before advertising new features. A merged profile or a Windows CI artifact is not a release asset. Workshop players do not need a separate GitHub download.
 
 The initial `v0.1.0-rc.1` release contained the native bytes accepted for PR #20 and a documentation-only Workshop item. Its provenance remains scoped to that artifact. A package containing the graphical executable needs its own verification and provenance.
