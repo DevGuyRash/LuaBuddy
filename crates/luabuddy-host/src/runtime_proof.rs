@@ -464,7 +464,7 @@ fn click_to_start_request(env: &mut JNIEnv<'_>, fixture: &Fixture) -> Result<()>
             let withdrawn = || -> Result<usize> {
                 Ok(journal(fixture, "click-to-start.finished")?
                     .iter()
-                    .filter(|entry| entry["message"].as_str().is_some_and(|text| text.contains("withdrawn")))
+                    .filter(|entry| entry["message"].as_str().is_some_and(|text| text.contains("stopped pressing")))
                     .count())
             };
             let before = withdrawn()?;

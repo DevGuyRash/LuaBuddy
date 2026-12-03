@@ -166,6 +166,9 @@ fn request(
         } else if !existing_player {
             request.connection = None;
             request.awaiting_player = false;
+            // It is for the next loading screen: one that already closed
+            // before the watcher noticed must not end it.
+            request.loading = None;
         }
         let scope = if request.connection.is_some() {
             ", if the server resumes an existing character"
@@ -248,7 +251,7 @@ fn watch(env: &mut JNIEnv<'_>) -> Result<()> {
                 drop(watch);
                 log::info(
                     "click-to-start.finished",
-                    "The request's connection ended or changed; any click it posted was withdrawn",
+                    "The request's connection ended or changed, so LuaBuddy stopped pressing Click to Start for it",
                 )
                 .write();
                 return Ok(());
@@ -312,6 +315,20 @@ pub(super) fn connected(env: &mut JNIEnv<'_>) -> Result<()> {
     else {
         return Ok(());
     };
+    // A request for a connection that has since ended is the watcher's to end.
+    let current = env
+        .with_local_frame(4, |env| -> jni::errors::Result<bool> {
+            let current = connection(env)?;
+            match &request.connection {
+                Some(expected) => env.is_same_object(&current, expected.as_obj()),
+                None => Ok(true),
+            }
+        })
+        .map_err(|error| failure(env, error))?;
+    if !current {
+        WAKE.notify_one();
+        return Ok(());
+    }
     let queued = env
         .with_local_frame(8, |env| -> jni::errors::Result<bool> {
             let states = env
