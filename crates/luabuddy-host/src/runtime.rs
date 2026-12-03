@@ -221,7 +221,8 @@ pub fn retry_extensions(context: &mut Context<'_, '_>, session_id: u64) -> Resul
 }
 
 /// Every event the runtime acts on.
-pub const EVENTS: [&str; 7] = [
+pub const EVENTS: [&str; 8] = [
+    "OnConnected",
     "OnMainMenuEnter",
     "OnGameBoot",
     "OnGameStart",
@@ -235,6 +236,7 @@ pub const EVENTS: [&str; 7] = [
 pub fn watches(name: &str, enter: bool) -> bool {
     match name {
         "OnMainMenuEnter" | "OnGameStart" | "OnCreateUI" => true,
+        "OnConnected" => !enter,
         "OnGameBoot" => enter,
         "OnTick" => !enter && AFTER_TICK.load(Ordering::Relaxed),
         "OnFETick" => !enter && crate::menu::pending(),
@@ -248,6 +250,9 @@ static AFTER_TICK: AtomicBool = AtomicBool::new(false);
 pub fn event(env: &mut JNIEnv<'_>, name: &str, enter: bool) -> Result<()> {
     if !watches(name, enter) {
         return Ok(());
+    }
+    if name == "OnConnected" {
+        return click_to_start::connected(env);
     }
     let mut context = Context::current(env)?;
     if name == "OnGameBoot" {
@@ -474,7 +479,11 @@ fn start(context: &mut Context<'_, '_>, load: bool, start_entered: bool) -> Resu
         ("refresh", refresh_callback as callables::Handler),
         ("reload", reload_callback),
         ("retryPatches", retry_patches_callback),
-        ("skipClickToStart", click_to_start::callback),
+        ("skipClickToStart", click_to_start::callback::<false>),
+        (
+            "skipClickToStartForExistingPlayer",
+            click_to_start::callback::<true>,
+        ),
     ] {
         let function = callable(context, handler)?;
         context.set(&state, name, &function)?;
