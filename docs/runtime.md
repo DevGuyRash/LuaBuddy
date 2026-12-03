@@ -22,9 +22,9 @@ One-launch registrations have a separate process lifetime. On its first client e
 
 ## Click to Start
 
-A mod can call `LuaBuddy.skipClickToStart(seconds)` to let the next single-player or multiplayer loading screen continue automatically. Each call opts in for one loading screen and returns `true` when accepted. With no argument or with `nil`, the request stays pending for 300 seconds. A finite number of seconds is clamped to 10–1800. A new request while one is pending renews its timeout. An invalid argument returns `false` and an error message.
+A mod can call `LuaBuddy.skipClickToStart(seconds)` to let the next single-player or multiplayer loading screen continue automatically. Each call opts in for one loading screen and returns `true` when accepted. With no argument or with `nil`, the request stays pending for 300 seconds. A finite number of seconds is clamped to 10–1800. A new request while one is pending renews its timeout, except as described for connection requests below. An invalid argument returns `false` and an error message.
 
-For an automatic multiplayer reconnect, call `LuaBuddy.skipClickToStartForExistingPlayer(seconds)` when `OnConnectionStateChanged` reports `Connected`. This request applies to that connection only. It proceeds only when the game takes an existing character directly to its loading queue. Character creation retains its click prompt.
+For an automatic multiplayer reconnect, call `LuaBuddy.skipClickToStartForExistingPlayer(seconds)` when `OnConnectionStateChanged` reports `Connected`. This request applies to that connection only. It proceeds only when the game takes an existing character directly to its loading queue. Character creation retains its click prompt. A plain `skipClickToStart` request always covers the next loading screen: it drops a pending connection's character check, and a connection request made while a plain one is pending only renews its timeout. A connection request for a different connection replaces a pending connection request. A connection request also ends when its connection ends or changes; LuaBuddy then stops pressing for it and clears any click it set on that connection's loading screen.
 
 The request survives Lua resets in the same game process. The game handles the click only once its own loading and readiness checks pass. The request ends when that loading screen leaves or the timeout elapses. Call `LuaBuddy.skipClickToStart(false)` to cancel a pending request. Cancellation returns `true` even if there is no request. The capability applies only to Click to Start. Errors and other prompts still require the game's normal handling.
 
@@ -160,7 +160,7 @@ Each entry has `time` (UTC), `seq`, `session`, `level`, `event` and `message`. I
 | --- | --- |
 | Agent initialization, callback errors and world readiness | `agent.started`, `agent.limited`, `agent.startup`, `agent.lifecycle`, `lifecycle.failed`, `session.started`, `session.ready` |
 | Restoring the player's mods on a menu built from a server's list | `menu.restore` |
-| Opt-in Click to Start requests | `click-to-start.requested`, `click-to-start.finished`, `click-to-start.expired`, `click-to-start.cancelled`, `click-to-start.failed` |
+| Opt-in Click to Start requests | `click-to-start.requested`, `click-to-start.confirmed`, `click-to-start.finished`, `click-to-start.expired`, `click-to-start.cancelled`, `click-to-start.failed` |
 | Profile and catalog reading, one-launch claims | `profile.template`, `profile.templates`, `profile.unreadable`, `catalog.unreadable`, `catalog.eligibility`, `selection.once` |
 | Reading and compiling ahead | `prefetch.done`, `prefetch.compiled`, `prefetch.skipped` |
 | Loader operation and ordering | `loader.intent`, `loader.resolved`, `loader.outcome`, `loader.failed` |
