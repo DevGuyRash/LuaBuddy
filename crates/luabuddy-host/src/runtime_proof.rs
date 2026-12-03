@@ -416,10 +416,19 @@ fn click_to_start_request(env: &mut JNIEnv<'_>, fixture: &Fixture) -> Result<()>
             set_connection(&mut context, true)?;
             lua(&mut context, "assert(LuaBuddy.skipClickToStartForExistingPlayer(60))")?;
             // A mod loaded again after reset can renew from its OnConnected wrapper.
-            lua(&mut context, "assert(LuaBuddy.skipClickToStart(60))")?;
+            lua(&mut context, "assert(LuaBuddy.skipClickToStartForExistingPlayer(60))")?;
             trigger(&mut context, "OnConnected")?;
             if journal(fixture, "click-to-start.cancelled")?.len() != cancelled + 2 || force_done(&mut context, second.as_obj())? {
                 return Err("A join sent to character creation kept an automatic click".into());
+            }
+            // A plain request covers the next loading screen without the character check.
+            lua(&mut context, "assert(LuaBuddy.skipClickToStartForExistingPlayer(60)); assert(LuaBuddy.skipClickToStart(60))")?;
+            await_click_proof("A plain request kept a connection's character check", || {
+                force_done(&mut context, second.as_obj())
+            })?;
+            lua(&mut context, "assert(LuaBuddy.skipClickToStart(false))")?;
+            if journal(fixture, "click-to-start.cancelled")?.len() != cancelled + 3 || force_done(&mut context, second.as_obj())? {
+                return Err("Cancelling a plain request left its click".into());
             }
             lua(&mut context, "assert(LuaBuddy.skipClickToStartForExistingPlayer(60))")?;
             set_connection(&mut context, true)?;
@@ -429,15 +438,42 @@ fn click_to_start_request(env: &mut JNIEnv<'_>, fixture: &Fixture) -> Result<()>
             if force_done(&mut context, second.as_obj())? {
                 return Err("Replacing an automatic connection clicked the manual connection's loading screen".into());
             }
+            // A connection request while a plain one is pending keeps the plain one's reach.
+            lua(&mut context, "assert(LuaBuddy.skipClickToStart(60)); assert(LuaBuddy.skipClickToStartForExistingPlayer(60))")?;
+            await_click_proof("A connection request narrowed a pending plain request", || {
+                force_done(&mut context, second.as_obj())
+            })?;
+            lua(&mut context, "assert(LuaBuddy.skipClickToStart(false))")?;
+            if journal(fixture, "click-to-start.cancelled")?.len() != cancelled + 4 || force_done(&mut context, second.as_obj())? {
+                return Err("Cancelling the widened request left its click".into());
+            }
+            let confirmed = journal(fixture, "click-to-start.confirmed")?.len();
             lua(&mut context, "assert(LuaBuddy.skipClickToStartForExistingPlayer(60))")?;
             context.jni(|env| {
                 let queue = env.alloc_object("zombie/gameStates/LoadingQueueState")?;
                 env.set_field(machine.as_obj(), "forceNext", "Lzombie/gameStates/GameState;", JValue::Object(&queue))
             })?;
             trigger(&mut context, "OnConnected")?;
+            if journal(fixture, "click-to-start.confirmed")?.len() != confirmed + 1 {
+                return Err("The confirmed existing player was not journaled".into());
+            }
             await_click_proof("The confirmed existing player's loading queue did not receive its click", || {
                 force_done(&mut context, second.as_obj())
-            })
+            })?;
+            // The connection drops after the click was posted: the click is withdrawn.
+            let withdrawn = || -> Result<usize> {
+                Ok(journal(fixture, "click-to-start.finished")?
+                    .iter()
+                    .filter(|entry| entry["message"].as_str().is_some_and(|text| text.contains("withdrawn")))
+                    .count())
+            };
+            let before = withdrawn()?;
+            set_connection(&mut context, true)?;
+            await_click_proof("A dropped connection did not end its request", || Ok(withdrawn()? == before + 1))?;
+            if force_done(&mut context, second.as_obj())? {
+                return Err("A dropped connection left its posted click".into());
+            }
+            Ok(())
         })();
         let clear_queue = context.jni(|env| env.set_field(machine.as_obj(), "forceNext", "Lzombie/gameStates/GameState;", JValue::Object(&JObject::null())));
         let clear_connection = set_connection(&mut context, false);

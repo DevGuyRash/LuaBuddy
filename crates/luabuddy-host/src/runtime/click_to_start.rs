@@ -145,28 +145,37 @@ fn request(
                 .map_err(|err| format!("Start Click to Start watcher: {err}"))?;
             watch.running = true;
         }
-        let new_connection = match (
-            &connection,
-            watch.pending.as_ref().and_then(|r| r.connection.as_ref()),
-        ) {
-            (Some(next), Some(current)) => {
+        // A plain request covers the next loading screen whatever led to it,
+        // so it drops a pending connection's character check and is never
+        // narrowed by one; a request for another connection replaces the old.
+        let pending = watch.pending.as_ref().map(|r| r.connection.as_ref());
+        let replace = match (&connection, pending) {
+            (Some(next), Some(Some(current))) => {
                 !context.jni(|env| env.is_same_object(next.as_obj(), current.as_obj()))?
             }
             (Some(_), None) => true,
-            (None, _) => false,
+            _ => false,
         };
-        if new_connection && let Some(old) = watch.cancel() {
+        if replace && let Some(old) = watch.cancel() {
             revoke(context.env, old);
         }
         let request = watch.arm(Instant::now(), timeout);
-        if new_connection {
+        if replace {
             request.connection = connection;
             request.awaiting_player = true;
+        } else if !existing_player {
+            request.connection = None;
+            request.awaiting_player = false;
         }
+        let scope = if request.connection.is_some() {
+            ", if the server resumes an existing character"
+        } else {
+            ""
+        };
         log::info(
             "click-to-start.requested",
             format!(
-                "Requested Click to Start within {} seconds",
+                "Requested Click to Start within {} seconds{scope}",
                 timeout.as_secs_f64()
             ),
         )
@@ -217,14 +226,29 @@ fn watch(env: &mut JNIEnv<'_>) -> Result<()> {
             return Ok(());
         };
         match env.with_local_frame(16, |env| poll(env, request)) {
-            Ok(false) => {}
-            Ok(true) => {
+            Ok(Poll::Waiting) => {}
+            Ok(Poll::LoadingEnded) => {
                 watch.pending = None;
                 watch.running = false;
                 drop(watch);
                 log::info(
                     "click-to-start.finished",
-                    "The requested loading screen or connection ended",
+                    "The requested loading screen ended",
+                )
+                .write();
+                return Ok(());
+            }
+            Ok(Poll::ConnectionEnded) => {
+                // A click posted on that connection's loading screen must not
+                // outlive it. Withdraw it before another request can post one.
+                if let Some(request) = watch.cancel() {
+                    revoke(env, request);
+                }
+                watch.running = false;
+                drop(watch);
+                log::info(
+                    "click-to-start.finished",
+                    "The request's connection ended or changed; any click it posted was withdrawn",
                 )
                 .write();
                 return Ok(());
@@ -306,8 +330,15 @@ pub(super) fn connected(env: &mut JNIEnv<'_>) -> Result<()> {
         .map_err(|error| failure(env, error))?;
     if queued {
         request.awaiting_player = false;
+        log::info(
+            "click-to-start.confirmed",
+            "The server is resuming an existing character",
+        )
+        .write();
     } else {
-        watch.cancel();
+        if let Some(request) = watch.cancel() {
+            revoke(env, request);
+        }
         log::info(
             "click-to-start.cancelled",
             "The server did not resume an existing character",
@@ -318,19 +349,25 @@ pub(super) fn connected(env: &mut JNIEnv<'_>) -> Result<()> {
     Ok(())
 }
 
-fn poll(env: &mut JNIEnv<'_>, request: &mut Request) -> jni::errors::Result<bool> {
+enum Poll {
+    Waiting,
+    LoadingEnded,
+    ConnectionEnded,
+}
+
+fn poll(env: &mut JNIEnv<'_>, request: &mut Request) -> jni::errors::Result<Poll> {
     if let Some(expected) = &request.connection {
         let current = connection(env)?;
         if !env.is_same_object(&current, expected.as_obj())? {
-            return Ok(true);
+            return Ok(Poll::ConnectionEnded);
         }
         if request.awaiting_player {
-            return Ok(false);
+            return Ok(Poll::Waiting);
         }
     }
     let window = bridge::loaded_system_class(env, "zombie.GameWindow")?;
     if window.is_null() {
-        return Ok(false);
+        return Ok(Poll::Waiting);
     }
     let states = env
         .get_static_field(window, "states", "Lzombie/gameStates/GameStateMachine;")?
@@ -343,28 +380,28 @@ fn poll(env: &mut JNIEnv<'_>, request: &mut Request) -> jni::errors::Result<bool
     };
     let newly_observed = if let Some(loading) = &request.loading {
         if !env.is_same_object(&current, loading.as_obj())? {
-            return Ok(true);
+            return Ok(Poll::LoadingEnded);
         }
         None
     } else {
         if current.is_null() {
-            return Ok(false);
+            return Ok(Poll::Waiting);
         }
         let loading = bridge::loaded_system_class(env, "zombie.gameStates.GameLoadingState")?;
         if loading.is_null() || !env.is_instance_of(&current, loading)? {
-            return Ok(false);
+            return Ok(Poll::Waiting);
         }
         Some(env.new_global_ref(&current)?)
     };
     if Instant::now() >= request.deadline {
-        return Ok(false);
+        return Ok(Poll::Waiting);
     }
     // enter() may still clear this. The game's update consumes it only after its readiness checks.
     env.set_field(&current, "forceDone", "Z", JValue::Bool(1))?;
     if let Some(loading) = newly_observed {
         request.loading = Some(loading);
     }
-    Ok(false)
+    Ok(Poll::Waiting)
 }
 
 #[cfg(test)]
