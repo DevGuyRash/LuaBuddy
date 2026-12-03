@@ -23,17 +23,21 @@ struct Watch {
 struct Request {
     deadline: Instant,
     loading: Option<GlobalRef>,
+    connection: Option<GlobalRef>,
+    awaiting_player: bool,
 }
 
 impl Watch {
-    fn arm(&mut self, now: Instant, timeout: Duration) {
+    fn arm(&mut self, now: Instant, timeout: Duration) -> &mut Request {
         let deadline = now + timeout;
-        self.pending
-            .get_or_insert(Request {
-                deadline,
-                loading: None,
-            })
-            .deadline = deadline;
+        let request = self.pending.get_or_insert(Request {
+            deadline,
+            loading: None,
+            connection: None,
+            awaiting_player: false,
+        });
+        request.deadline = deadline;
+        request
     }
 
     fn cancel(&mut self) -> Option<Request> {
@@ -72,7 +76,7 @@ impl Argument {
     }
 }
 
-pub(super) fn callback<'vm>(
+pub(super) fn callback<'vm, const EXISTING_PLAYER: bool>(
     env: &mut JNIEnv<'vm>,
     frame: &JObject<'vm>,
     count: i32,
@@ -80,7 +84,7 @@ pub(super) fn callback<'vm>(
 ) -> Result<i32> {
     let mut context = Context::current(env)?;
     validate_session(&mut context, session_id)?;
-    let result = request(&mut context, frame, count);
+    let result = request(&mut context, frame, count, EXISTING_PLAYER);
     let accepted = context.boolean(result.is_ok())?;
     match result {
         Ok(()) => context.frame_return(frame, &[accepted]),
@@ -91,7 +95,12 @@ pub(super) fn callback<'vm>(
     }
 }
 
-fn request(context: &mut Context<'_, '_>, frame: &JObject<'_>, count: i32) -> Result<()> {
+fn request(
+    context: &mut Context<'_, '_>,
+    frame: &JObject<'_>,
+    count: i32,
+    existing_player: bool,
+) -> Result<()> {
     let args = context.frame_arguments(frame, count)?;
     let argument = match args.as_slice() {
         [] => Argument::Default,
@@ -112,6 +121,17 @@ fn request(context: &mut Context<'_, '_>, frame: &JObject<'_>, count: i32) -> Re
         _ => Argument::Invalid,
     };
     let timeout = argument.timeout()?;
+    let connection = if existing_player && timeout.is_some() {
+        Some(context.jni(|env| {
+            let current = connection(env)?;
+            if current.is_null() {
+                return Err(jni::errors::Error::NullPtr("active multiplayer connection"));
+            }
+            env.new_global_ref(current)
+        })?)
+    } else {
+        None
+    };
     let mut watch = lock()?;
     if let Some(expired) = watch.expire(Instant::now()) {
         expire(context.env, expired);
@@ -125,7 +145,24 @@ fn request(context: &mut Context<'_, '_>, frame: &JObject<'_>, count: i32) -> Re
                 .map_err(|err| format!("Start Click to Start watcher: {err}"))?;
             watch.running = true;
         }
-        watch.arm(Instant::now(), timeout);
+        let new_connection = match (
+            &connection,
+            watch.pending.as_ref().and_then(|r| r.connection.as_ref()),
+        ) {
+            (Some(next), Some(current)) => {
+                !context.jni(|env| env.is_same_object(next.as_obj(), current.as_obj()))?
+            }
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        if new_connection && let Some(old) = watch.cancel() {
+            revoke(context.env, old);
+        }
+        let request = watch.arm(Instant::now(), timeout);
+        if new_connection {
+            request.connection = connection;
+            request.awaiting_player = true;
+        }
         log::info(
             "click-to-start.requested",
             format!(
@@ -187,7 +224,7 @@ fn watch(env: &mut JNIEnv<'_>) -> Result<()> {
                 drop(watch);
                 log::info(
                     "click-to-start.finished",
-                    "The requested loading screen ended",
+                    "The requested loading screen or connection ended",
                 )
                 .write();
                 return Ok(());
@@ -232,7 +269,65 @@ fn revoke(env: &mut JNIEnv<'_>, request: Request) {
     }
 }
 
+fn connection<'a>(env: &mut JNIEnv<'a>) -> jni::errors::Result<JObject<'a>> {
+    env.get_static_field(
+        "zombie/network/GameClient",
+        "connection",
+        "Lzombie/core/raknet/UdpConnection;",
+    )?
+    .l()
+}
+
+/// Vanilla chooses the loading queue here for a saved player, or a creation screen for a new one.
+pub(super) fn connected(env: &mut JNIEnv<'_>) -> Result<()> {
+    let mut watch = lock()?;
+    let Some(request) = watch
+        .pending
+        .as_mut()
+        .filter(|request| request.awaiting_player)
+    else {
+        return Ok(());
+    };
+    let queued = env
+        .with_local_frame(8, |env| -> jni::errors::Result<bool> {
+            let states = env
+                .get_static_field(
+                    "zombie/GameWindow",
+                    "states",
+                    "Lzombie/gameStates/GameStateMachine;",
+                )?
+                .l()?;
+            let next = env
+                .get_field(states, "forceNext", "Lzombie/gameStates/GameState;")?
+                .l()?;
+            Ok(!next.is_null()
+                && env.is_instance_of(next, "zombie/gameStates/LoadingQueueState")?)
+        })
+        .map_err(|error| failure(env, error))?;
+    if queued {
+        request.awaiting_player = false;
+    } else {
+        watch.cancel();
+        log::info(
+            "click-to-start.cancelled",
+            "The server did not resume an existing character",
+        )
+        .write();
+    }
+    WAKE.notify_one();
+    Ok(())
+}
+
 fn poll(env: &mut JNIEnv<'_>, request: &mut Request) -> jni::errors::Result<bool> {
+    if let Some(expected) = &request.connection {
+        let current = connection(env)?;
+        if !env.is_same_object(&current, expected.as_obj())? {
+            return Ok(true);
+        }
+        if request.awaiting_player {
+            return Ok(false);
+        }
+    }
     let window = bridge::loaded_system_class(env, "zombie.GameWindow")?;
     if window.is_null() {
         return Ok(false);

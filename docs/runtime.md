@@ -24,6 +24,8 @@ One-launch registrations have a separate process lifetime. On its first client e
 
 A mod can call `LuaBuddy.skipClickToStart(seconds)` to let the next single-player or multiplayer loading screen continue automatically. Each call opts in for one loading screen and returns `true` when accepted. With no argument or with `nil`, the request stays pending for 300 seconds. A finite number of seconds is clamped to 10–1800. A new request while one is pending renews its timeout. An invalid argument returns `false` and an error message.
 
+For an automatic multiplayer reconnect, call `LuaBuddy.skipClickToStartForExistingPlayer(seconds)` when `OnConnectionStateChanged` reports `Connected`. This request applies to that connection only. It proceeds only when the game takes an existing character directly to its loading queue. Character creation retains its click prompt.
+
 The request survives Lua resets in the same game process. The game handles the click only once its own loading and readiness checks pass. The request ends when that loading screen leaves or the timeout elapses. Call `LuaBuddy.skipClickToStart(false)` to cancel a pending request. Cancellation returns `true` even if there is no request. The capability applies only to Click to Start. Errors and other prompts still require the game's normal handling.
 
 ## Profile fields

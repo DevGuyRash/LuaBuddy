@@ -403,6 +403,45 @@ fn click_to_start_request(env: &mut JNIEnv<'_>, fixture: &Fixture) -> Result<()>
         if force_done(&mut context, second.as_obj())? {
             return Err("The second loading screen received the first screen's click".into());
         }
+
+        lua(&mut context, "assert(LuaBuddy.skipClickToStartForExistingPlayer(60) == false); Events.OnConnected.Add(function() end)")?;
+        let set_connection = |context: &mut Context<'_, '_>, present: bool| {
+            context.jni(|env| {
+                let field = env.get_static_field_id("zombie/network/GameClient", "connection", "Lzombie/core/raknet/UdpConnection;")?;
+                let connection = if present { env.alloc_object("zombie/core/raknet/UdpConnection")? } else { JObject::null() };
+                env.set_static_field("zombie/network/GameClient", field, JValue::Object(&connection))
+            })
+        };
+        let restore = (|| {
+            set_connection(&mut context, true)?;
+            lua(&mut context, "assert(LuaBuddy.skipClickToStartForExistingPlayer(60))")?;
+            // A mod loaded again after reset can renew from its OnConnected wrapper.
+            lua(&mut context, "assert(LuaBuddy.skipClickToStart(60))")?;
+            trigger(&mut context, "OnConnected")?;
+            if journal(fixture, "click-to-start.cancelled")?.len() != cancelled + 2 || force_done(&mut context, second.as_obj())? {
+                return Err("A join sent to character creation kept an automatic click".into());
+            }
+            lua(&mut context, "assert(LuaBuddy.skipClickToStartForExistingPlayer(60))")?;
+            set_connection(&mut context, true)?;
+            await_click_proof("A different network connection inherited the click", || {
+                Ok(journal(fixture, "click-to-start.finished")?.len() == finished + 2)
+            })?;
+            if force_done(&mut context, second.as_obj())? {
+                return Err("Replacing an automatic connection clicked the manual connection's loading screen".into());
+            }
+            lua(&mut context, "assert(LuaBuddy.skipClickToStartForExistingPlayer(60))")?;
+            context.jni(|env| {
+                let queue = env.alloc_object("zombie/gameStates/LoadingQueueState")?;
+                env.set_field(machine.as_obj(), "forceNext", "Lzombie/gameStates/GameState;", JValue::Object(&queue))
+            })?;
+            trigger(&mut context, "OnConnected")?;
+            await_click_proof("The confirmed existing player's loading queue did not receive its click", || {
+                force_done(&mut context, second.as_obj())
+            })
+        })();
+        let clear_queue = context.jni(|env| env.set_field(machine.as_obj(), "forceNext", "Lzombie/gameStates/GameState;", JValue::Object(&JObject::null())));
+        let clear_connection = set_connection(&mut context, false);
+        restore.and(clear_queue).and(clear_connection)?;
         Ok(())
     })();
     let cancellation = lua(&mut context, "LuaBuddy.skipClickToStart(false)").map(drop);
