@@ -18,6 +18,8 @@ On Linux, close the game, extract the whole archive and double-click `luabuddy` 
 
 These commands build a Linux source checkout. If you already extracted a Linux package, open a terminal in its folder and run `./luabuddy verify-package`, then `./luabuddy install`. See the [installer reference](docs/evolution/install.md) for custom locations and maintenance.
 
+If `test -x ./luabuddy` fails after extraction, extract the whole archive again using an archive manager and a filesystem that preserve Linux executable permissions. `verify-package` checks contents and native architecture, not the extracted launcher's executable permissions.
+
 Build with the pinned Rust toolchain and lockfile, then create an integrity-checked package. Do not copy proprietary game files into a package.
 
 ```sh
