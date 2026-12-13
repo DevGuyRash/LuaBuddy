@@ -9,6 +9,6 @@ publish = false
 [dependencies]
 jni = { version = "=0.21.1", features = ["invocation"] }
 libloading = "=0.8.9"
-serde_json = "=1.0.145"
+serde_json = "=1.0.157"
 sha2 = "=0.10.9"
 luabuddy-patcher = { path = "../../crates/luabuddy-patcher" }

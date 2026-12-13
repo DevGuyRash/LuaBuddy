@@ -9,4 +9,4 @@ publish = false
 [dependencies]
 jni = { version = "=0.21.1", features = ["invocation"] }
 luabuddy-core = { path = "../../crates/luabuddy-core" }
-serde_json = "=1.0.145"
+serde_json = "=1.0.157"
